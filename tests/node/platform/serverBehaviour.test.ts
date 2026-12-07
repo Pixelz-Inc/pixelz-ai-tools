@@ -327,14 +327,20 @@ describe('agent-facing results', () => {
     });
 
     it('platform: rejected credentials come back as [AUTH_ERROR] with .env advice and no key', async () => {
-        stubFetch(json(200, { ErrorCode: 'InvalidCustomerInformation', Message: 'Invalid key key123' }));
+        // Awkward values on purpose: + / = @ change under URL-encoding, so a clean key proves nothing.
+        const key = 'ab+cd/ef=gh';
+        const email = 'jo+x@example.com';
+        vi.stubEnv('PIXELZ_PLATFORM_API_KEY', key);
+        vi.stubEnv('PIXELZ_PLATFORM_EMAIL', email);
+        stubFetch(json(200, { ErrorCode: 'InvalidCustomerInformation',
+            Message: `Invalid ${email} / ${key} (${encodeURIComponent(email)} / ${encodeURIComponent(key)})` }));
         const mod = await loadPlatform();
         const res: any = await mod.callTool('get_contact', {});
+        const out = text(res);
         expect(res.isError).toBe(true);
-        expect(text(res)).toMatch(/^Error: \[AUTH_ERROR\] Platform API rejected the credentials/);
-        expect(text(res)).toContain('Next step: The credentials are missing or were rejected.');
-        // Redaction runs after the hint is added, so an echoed key never reaches the agent.
-        expect(text(res)).not.toContain('key123');
+        expect(out).toMatch(/^Error: \[AUTH_ERROR\] Platform API rejected the credentials/);
+        expect(out).toContain('Next step: The credentials are missing or were rejected.');
+        for (const secret of [key, email, encodeURIComponent(key), encodeURIComponent(email)]) expect(out).not.toContain(secret);
     });
 
     it('a 404 tells the agent not to guess IDs', async () => {

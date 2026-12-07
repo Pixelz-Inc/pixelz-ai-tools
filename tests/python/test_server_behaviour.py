@@ -377,17 +377,25 @@ def test_platform_results_are_compact_with_a_next_step():
     assert 'waiting for a reply from the user' in out['next_step']
 
 
-@patch.dict(os.environ, PLATFORM_ENV, clear=False)
+# Awkward values on purpose: + / = @ change under URL-encoding, so a clean key proves nothing.
+AWKWARD_KEY = 'ab+cd/ef=gh'
+AWKWARD_EMAIL = 'jo+x@example.com'
+
+
+@patch.dict(os.environ, {**PLATFORM_ENV, 'PIXELZ_PLATFORM_API_KEY': AWKWARD_KEY, 'PIXELZ_PLATFORM_EMAIL': AWKWARD_EMAIL}, clear=False)
 def test_platform_rejected_credentials_are_an_auth_error_with_env_advice_and_no_key():
+    from urllib.parse import quote, quote_plus
     mod = load_platform_server()
-    with patch.object(mod._session, 'get', return_value=_ok({'ErrorCode': 'InvalidCustomerInformation', 'Message': 'Invalid key key123'})):
+    echoed = (f'Invalid {AWKWARD_EMAIL} / {AWKWARD_KEY} '
+              f'({quote(AWKWARD_EMAIL, safe="")} / {quote(AWKWARD_KEY, safe="")} / {quote_plus(AWKWARD_KEY)})')
+    with patch.object(mod._session, 'get', return_value=_ok({'ErrorCode': 'InvalidCustomerInformation', 'Message': echoed})):
         with pytest.raises(Exception) as exc:
             mod.get_contact()
     msg = str(exc.value)
     assert msg.startswith('[AUTH_ERROR] Platform API rejected the credentials')
     assert 'Next step: The credentials are missing or were rejected.' in msg
-    # Redaction runs after the hint is added, so an echoed key never reaches the agent.
-    assert 'key123' not in msg
+    for secret in (AWKWARD_KEY, AWKWARD_EMAIL, quote(AWKWARD_KEY, safe=''), quote(AWKWARD_EMAIL, safe=''), quote_plus(AWKWARD_KEY)):
+        assert secret not in msg, secret
 
 
 @patch.dict(os.environ, AUTOMATION_ENV, clear=False)
