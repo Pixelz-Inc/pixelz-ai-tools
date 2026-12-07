@@ -137,11 +137,147 @@ def resolve_status(value):
     lower = str(value).lower()
     return STATUS_ALIASES.get(lower, value)
 
+def _is_zero(value):
+    # bool is an int subclass: False == 0 must not count as the API's numeric "no error".
+    return value == 0 and not isinstance(value, bool)
+
 def check_api_error(data):
     if isinstance(data, dict):
         code = data.get('ErrorCode')
-        if code is not None and code != 'NoError' and code != 0:
+        if code is not None and code != 'NoError' and not _is_zero(code):
+            # Bad credentials arrive as a 200 with this code; tag them as the auth failure they are.
+            if code == 'InvalidCustomerInformation':
+                raise Exception(f"[AUTH_ERROR] Platform API rejected the credentials: {data.get('Message') or ''}")
             raise Exception(f"[API_ERROR] {code}: {data.get('Message', '')}")
+
+# --- Agent-facing tool results ---
+# Guidance that depends on the outcome travels in the result (next_step) rather than in every
+# tool description, and results are compact JSON: indentation is pure token cost to an agent.
+# The Node twin in pixelz-common.js must produce the same text (tests/node/platform/toolResults.test.ts compares them; an API
+# float like 100.0 is the one known difference: Python keeps the .0).
+
+_NO_LOOP = 'never call it in a loop'
+_JOB_QUEUED = f'Job queued. Most jobs finish in 30-60 seconds: check it once with get_job_status, after other work or when the user asks; {_NO_LOOP}.'
+_JOB_PENDING = f'Still processing. Tell the user, and check again with get_job_status after other work or when the user asks; {_NO_LOOP}.'
+_JOB_DONE = 'Done: result.result_image_url is the output. It is a temporary URL, so download it if the user wants to keep it.'
+_JOB_DONE_TRIMAP = f'{_JOB_DONE} To use the trimap, pass that URL as trimapUrl to remove_background or create_mask.'
+_JOB_FAILED = 'The job failed. Tell the user and ask before resubmitting: a resubmission is a new billable job.'
+_ORDER_CREATED = f'Order created. Manual retouching takes hours, not seconds: track it with get_image_status(imageTicket) when the user asks; {_NO_LOOP}.'
+_IMAGE_IN_PROGRESS = f'In production. Check again with get_image_status when the user asks; {_NO_LOOP}.'
+_IMAGE_FINISHED = 'Finished: FinalImagesURL lists the retouched file(s).'
+_IMAGE_NEEDS_USER = {
+    12: 'Pixelz could not download the source image. Tell the user (the image URL must be publicly reachable) and ask before resubmitting.',
+    90: 'Rejected by Pixelz. Tell the user and ask how to proceed; do not resubmit on your own.',
+    95: 'Pixelz is waiting for a reply from the user before work can continue. Tell the user.',
+}
+_IMAGE_IN_PROGRESS_CODES = {10, 20, 30, 40, 60, 62, 64, 66}
+_IMAGE_DELIVERY_FAILED_CODES = {72, 74, 76, 78}
+_IMAGE_DELIVERY_FAILED = 'Delivery of the finished image failed. Tell the user.'
+# The Platform API's documented page size when imagesPerPage is not given.
+_DEFAULT_PAGE_SIZE = 10
+
+def automation_next_step(data):
+    if not isinstance(data, dict):
+        return None
+    status = data.get('status')
+    name = status.get('status_name') if isinstance(status, dict) else None
+    if name in ('Created', 'ReadyForProcess', 'Processing'):
+        return _JOB_PENDING
+    if name in ('Completed', 'Delivered'):
+        return _JOB_DONE_TRIMAP if data.get('job_type') == 'CreateTrimap' else _JOB_DONE
+    if name == 'Failed':
+        return _JOB_FAILED
+    if name is None and data.get('job_id') is not None:
+        return _JOB_QUEUED
+    return None
+
+def _as_int(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(f) if f.is_integer() else None
+
+def platform_next_step(tool, data, args=None):
+    if not isinstance(data, dict):
+        return None
+    args = args or {}
+    if tool in ('upload_image', 'white_glove_service', 'stack_image'):
+        return _ORDER_CREATED if data.get('ImageTicket') else None
+    if tool == 'get_image_status':
+        s = data.get('ImageStatus')
+        if not isinstance(s, dict):
+            return None
+        code = _as_int(s.get('StatusId'))
+        if code in _IMAGE_NEEDS_USER:
+            return _IMAGE_NEEDS_USER[code]
+        if code in _IMAGE_DELIVERY_FAILED_CODES:
+            return _IMAGE_DELIVERY_FAILED
+        final = s.get('FinalImagesURL')
+        if code in (70, 80) or (isinstance(final, list) and final):
+            return _IMAGE_FINISHED
+        if code in _IMAGE_IN_PROGRESS_CODES:
+            return _IMAGE_IN_PROGRESS
+        return None
+    if tool == 'list_images':
+        images = data.get('Images')
+        per_page = args.get('imagesPerPage')
+        per_page = _DEFAULT_PAGE_SIZE if per_page is None else per_page
+        if isinstance(images, list) and images and len(images) >= per_page:
+            page = args.get('page')
+            next_page = (1 if page is None else page) + 1
+            next_page = int(next_page) if float(next_page).is_integer() else next_page
+            return f'This page is full, so more images may match: call list_images again with page={next_page} if needed.'
+    return None
+
+def tool_result_text(data, next_step=None):
+    """The text of a successful tool result: compact JSON without the Platform's no-error
+    envelope, plus next_step when there is outcome-specific guidance."""
+    out = data
+    if isinstance(data, dict):
+        out = dict(data)
+        if out.get('ErrorCode') == 'NoError' or ('ErrorCode' in out and _is_zero(out['ErrorCode'])):
+            del out['ErrorCode']
+        if 'Message' in out and out['Message'] in ('', None):
+            del out['Message']
+        if next_step:
+            out['next_step'] = next_step
+    # Separators and ensure_ascii match JSON.stringify, so both languages emit the same text.
+    return json.dumps(out, separators=(',', ':'), ensure_ascii=False)
+
+def recovery_hint(message, credential_vars, sync=False):
+    """Recovery advice for a tagged error message, or '' when the message already says what to do.
+    The credential advice must never invite the user to paste a key into the chat: agents
+    never see keys, and that is a product promise."""
+    m = re.match(r'\[([A-Z0-9_]+)\]', message)
+    if not m:
+        return ''
+    tag = m.group(1)
+    if tag in ('AUTH_ERROR', 'HTTP_401'):
+        return (f'The credentials are missing or were rejected. Ask the user to check {credential_vars} in the Pixelz .env file, '
+                'then restart the MCP server. Never ask the user to paste a key into the chat.')
+    if tag == 'HTTP_403':
+        return (f'Access denied. The credentials may be wrong, or the account may lack access to this operation: ask the user to check '
+                f'{credential_vars} in the Pixelz .env file or contact Pixelz support. Never ask the user to paste a key into the chat.')
+    if tag == 'HTTP_404':
+        return 'Not found. Check the ID you passed is one returned by an earlier result (jobId, imageTicket, templateId); do not guess IDs.'
+    if tag == 'HTTP_429':
+        return 'Rate limited. Wait before calling again.'
+    if re.fullmatch(r'HTTP_5\d\d', tag):
+        return ('Pixelz service error. Try again later. If this was a billable submission, ask the user before resubmitting: '
+                'the first attempt may have been created.')
+    if tag == 'TIMEOUT':
+        return ('Synchronous processing timed out. Retry without sync: async mode returns a job_id immediately.' if sync
+                else 'The request may still have completed on the server. If this was a billable submission, ask the user before resubmitting.')
+    if tag == 'NETWORK_ERROR':
+        return 'Could not reach the Pixelz API. Check the internet connection or proxy, then retry.'
+    return ''
+
+def with_recovery_hint(message, credential_vars, sync=False):
+    hint = recovery_hint(message, credential_vars, sync)
+    return f'{message}\nNext step: {hint}' if hint else message
 
 def parse_platform_presign(body):
     """Validate a Platform RequestPresignUrls response; return its first upload target ({'UploadUrl', 'DownloadUrl', ...})."""

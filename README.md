@@ -43,7 +43,7 @@ The installer rewrites each skill's command to the **absolute** path of the CLI 
 ## Key Features
 
 ### Zero-Context Auth Guard
-AI agents never see or handle your raw API keys. All tools load credentials internally from a `.env` file. If keys are missing, the tools return a structured `[AUTH_ERROR]` guiding the user to configure their environment.
+AI agents never see or handle your raw API keys. All tools load credentials internally from a `.env` file. If keys are missing or rejected, the tools return a structured `[AUTH_ERROR]` guiding the user to configure their environment — and the MCP servers tell the agent never to ask for a key in the chat.
 
 ### Transparent Local File Uploads
 Provide a local file path (e.g., `/home/user/product.jpg`) or a public URL. The tools automatically detect local paths and perform a secure, multi-step S3 upload (presigned URL + binary PUT) internally. To the AI, the process is a single seamless step.
@@ -53,6 +53,8 @@ Every skill and tool is optimized for AI reliability:
 - **Polling Guidance**: States expected job duration and instructs one check per turn rather than a wall-clock wait an agent cannot honor.
 - **Exhaustive Enums**: All possible options provided (e.g., 17 model-crop anatomical locations).
 - **Success Criteria**: Guides the AI on how to format output (Markdown tables for invoices, templates, etc.).
+- **Outcome-specific next steps (MCP)**: Results are compact JSON with a `next_step` field when the outcome calls for one — check a queued job later, pass a finished trimap on, involve the user when Pixelz needs a reply, fetch the next page. Errors end with a `Next step:` line saying how to recover (fix `.env`, don't guess IDs, retry without `sync`, don't resubmit a billable job blindly).
+- **Every parameter described**: Each tool and parameter carries a description, identical in the Node.js and Python servers (the test suite compares them word for word).
 
 ---
 

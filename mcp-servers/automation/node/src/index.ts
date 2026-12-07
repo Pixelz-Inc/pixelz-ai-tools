@@ -4,7 +4,8 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import path from "path";
 import { fileURLToPath } from 'url';
 import { z } from "zod";
-import { UploadFile, validateId, loadEnv, createRedactor, createLogger, createHttp, resolveLocalFile, readPackageVersion, isUrl, AUTOMATION_MIME_TYPES, AUTOMATION_UPLOAD_EXTENSIONS, HEX_COLOR, CROP_LOCATIONS, UPLOAD_UNAVAILABLE } from '../../../../shared/node/pixelz-common.js';
+import { UploadFile, validateId, loadEnv, createRedactor, createLogger, createHttp, resolveLocalFile, readPackageVersion, isUrl, AUTOMATION_MIME_TYPES, AUTOMATION_UPLOAD_EXTENSIONS, HEX_COLOR, CROP_LOCATIONS, UPLOAD_UNAVAILABLE,
+    automationNextStep, toolResultText, withRecoveryHint } from '../../../../shared/node/pixelz-common.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 loadEnv(path.resolve(__dirname, '../../../../.env'));
@@ -14,6 +15,7 @@ const readRepoVersion = (): string => readPackageVersion(path.resolve(__dirname,
 const AUTH_URL = 'https://id.pixelz.com/realms/pixelz-automations/protocol/openid-connect/token';
 const BASE_URL = 'https://automation-api.pixelz.com/v1';
 const REQUEST_TIMEOUT = 90000;
+const CREDENTIAL_VARS = 'PIXELZ_AUTOMATION_CLIENT_ID and PIXELZ_AUTOMATION_CLIENT_SECRET';
 
 const redactSecrets = createRedactor({
     envKeys: ['PIXELZ_AUTOMATION_CLIENT_ID', 'PIXELZ_AUTOMATION_CLIENT_SECRET'],
@@ -102,21 +104,27 @@ const COLOR_MARKER_JSON_SCHEMA = {
     additionalProperties: false
 } as const;
 
+const IMAGE_PATH_DESC = "Local file path (JPG, JPEG, PNG or WEBP; uploaded automatically) or public image URL.";
+const CALLBACK_DESC = "Webhook URL that receives the job result when processing finishes.";
+const SYNC_DESC = "Wait for the result instead of returning a job_id. Only if the user explicitly asks: it can time out on large images.";
+const TRIMAP_DESC = "URL of a trimap, for better edges on hair, fur or transparent areas: result.result_image_url of a completed create_trimap job.";
+const ASYNC_NOTE = "Async by default: returns a job_id to check with get_job_status. Set sync=true only if the user explicitly asks for it.";
+
 const TOOLS = [
             {
                 name: "remove_background",
                 annotations: CREATES_JOB,
-                description: "AI-powered background removal. Billed: 100 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30–60 seconds; call get_job_status once to check, never in a loop. featherWidth softens edges (0–1=sharp, >1=soft). Pass trimapUrl from create_trimap for complex edges. Only set sync=true if the user explicitly requests synchronous processing (risk of timeout).",
+                description: `AI background removal, to a transparent PNG or a solid colour. Billed: 100 tokens per job. ${ASYNC_NOTE}`,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
-                        backgroundColor: { type: "string", description: "Hex color for replacement background (e.g. #FFFFFF). Mutually exclusive with transparentBackground." },
-                        transparentBackground: { type: "boolean", description: "Return a transparent PNG. Defaults to true if backgroundColor is not set." },
-                        featherWidth: { type: "number", description: "Soften subject edges. 0–1 = sharp, >1 = soft." },
-                        trimapUrl: { type: "string", description: "URL of a trimap for improved edge quality. Generate one first with create_trimap." },
-                        callbackUrl: { type: "string", description: "Webhook URL to receive result notification." },
-                        sync: { type: "boolean", description: "Run synchronously. Only use if user explicitly requests it — may time out on large images." }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        backgroundColor: { type: "string", description: "Replacement background as a hex colour like #FFFFFF. Mutually exclusive with transparentBackground=true." },
+                        transparentBackground: { type: "boolean", description: "Return a transparent PNG. Defaults to true when backgroundColor is not set." },
+                        featherWidth: { type: "number", description: "Soften subject edges: 0-1 = sharp, >1 = soft." },
+                        trimapUrl: { type: "string", description: TRIMAP_DESC },
+                        callbackUrl: { type: "string", description: CALLBACK_DESC },
+                        sync: { type: "boolean", description: SYNC_DESC }
                     },
                     required: ["imagePath"]
                 }
@@ -124,19 +132,19 @@ const TOOLS = [
             {
                 name: "color_matching",
                 annotations: CREATES_JOB,
-                description: "AI-powered color correction. Billed: 100 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30–60 seconds; call get_job_status once to check, never in a loop. Only set sync=true if the user explicitly requests it.",
+                description: `AI colour correction: makes sampled points of the image match target colours or swatch images. Billed: 100 tokens per job. ${ASYNC_NOTE}`,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
                         colorMarkers: {
                             type: "array",
                             description: "Array of marker objects. Each requires x_coordinate, y_coordinate, and exactly one of swatch_color_code (hex) or swatch_image (object with swatch_image_url, x_coordinate, y_coordinate).",
                             minItems: 1,
                             items: COLOR_MARKER_JSON_SCHEMA
                         },
-                        callbackUrl: { type: "string" },
-                        sync: { type: "boolean", description: "Run synchronously. Only use if user explicitly requests it." }
+                        callbackUrl: { type: "string", description: CALLBACK_DESC },
+                        sync: { type: "boolean", description: SYNC_DESC }
                     },
                     required: ["imagePath", "colorMarkers"]
                 }
@@ -144,15 +152,15 @@ const TOOLS = [
             {
                 name: "create_mask",
                 annotations: CREATES_JOB,
-                description: "Generate a greyscale silhouette mask (white=subject, black=background). Billed: 100 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30–60 seconds; call get_job_status once to check, never in a loop. Only set sync=true if the user explicitly requests it.",
+                description: `Generate a greyscale silhouette mask (white=subject, black=background). Billed: 100 tokens per job. ${ASYNC_NOTE}`,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
-                        featherWidth: { type: "number", description: "Soften mask edges. 0–1 = sharp, >1 = soft." },
-                        trimapUrl: { type: "string", description: "URL of a trimap for improved accuracy on complex edges." },
-                        callbackUrl: { type: "string" },
-                        sync: { type: "boolean", description: "Run synchronously. Only use if user explicitly requests it." }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        featherWidth: { type: "number", description: "Soften mask edges: 0-1 = sharp, >1 = soft." },
+                        trimapUrl: { type: "string", description: TRIMAP_DESC },
+                        callbackUrl: { type: "string", description: CALLBACK_DESC },
+                        sync: { type: "boolean", description: SYNC_DESC }
                     },
                     required: ["imagePath"]
                 }
@@ -160,13 +168,13 @@ const TOOLS = [
             {
                 name: "create_trimap",
                 annotations: CREATES_JOB,
-                description: "Generate a trimap for complex subjects (hair, fur, transparent edges). Billed: 50 tokens per job. Default: async — returns job_id. Pass result trimapUrl to remove_background or create_mask for higher quality edges. Only set sync=true if the user explicitly requests it.",
+                description: `Generate a trimap for complex subjects (hair, fur, transparent edges), to pass as trimapUrl to remove_background or create_mask. Billed: 50 tokens per job. ${ASYNC_NOTE}`,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
-                        callbackUrl: { type: "string" },
-                        sync: { type: "boolean", description: "Run synchronously. Only use if user explicitly requests it." }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        callbackUrl: { type: "string", description: CALLBACK_DESC },
+                        sync: { type: "boolean", description: SYNC_DESC }
                     },
                     required: ["imagePath"]
                 }
@@ -174,15 +182,15 @@ const TOOLS = [
             {
                 name: "model_crop",
                 annotations: CREATES_JOB,
-                description: `Crop a model photograph using anatomical landmarks. At least one of topCropLocation / bottomCropLocation is required. Billed: 10 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30–60 seconds; call get_job_status once to check, never in a loop. Locations: ${CROP_LOCATIONS.join(', ')}. Only set sync=true if the user explicitly requests it.`,
+                description: `Crop a model photograph at anatomical landmarks. At least one of topCropLocation / bottomCropLocation is required. Billed: 10 tokens per job. ${ASYNC_NOTE}`,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
-                        topCropLocation: { type: "string", enum: CROP_LOCATIONS },
-                        bottomCropLocation: { type: "string", enum: CROP_LOCATIONS },
-                        callbackUrl: { type: "string" },
-                        sync: { type: "boolean", description: "Run synchronously. Only use if user explicitly requests it." }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        topCropLocation: { type: "string", enum: CROP_LOCATIONS, description: "Landmark where the top edge of the crop goes." },
+                        bottomCropLocation: { type: "string", enum: CROP_LOCATIONS, description: "Landmark where the bottom edge of the crop goes." },
+                        callbackUrl: { type: "string", description: CALLBACK_DESC },
+                        sync: { type: "boolean", description: SYNC_DESC }
                     },
                     required: ["imagePath"]
                 }
@@ -190,8 +198,8 @@ const TOOLS = [
             {
                 name: "get_job_status",
                 annotations: READ_ONLY,
-                description: "Check the status of any async Automation job (free). Most jobs finish in 30–60 seconds; large images can take several minutes. Call this once per check — never loop on it, since you cannot wait out an interval mid-turn. Read status.status_name: Created/ReadyForProcess/Processing = still working, report status and check again later; Completed or Delivered = result.result_image_url is ready; Failed = report the error to the user and ask whether to resubmit.",
-                inputSchema: { type: "object", properties: { jobId: { type: "string" } }, required: ["jobId"] }
+                description: "Check the status and result of an Automation job (free). Most jobs finish in 30-60 seconds; large images can take several minutes. Call it once per check, never in a loop: you cannot wait out an interval mid-turn. The result's next_step says what to do with the status.",
+                inputSchema: { type: "object", properties: { jobId: { type: "string", description: "The job_id returned when the job was created." } }, required: ["jobId"] }
             },
             {
                 name: "get_webhook_public_key",
@@ -366,7 +374,7 @@ async function callTool(name: string, args: any) {
                 throw new Error("Unknown tool");
         }
         log('info', `Tool ${name} succeeded`);
-        return { content: [{ type: "text", text: JSON.stringify(response.data, null, 2) }] };
+        return { content: [{ type: "text", text: toolResultText(response.data, automationNextStep(response.data)) }] };
     } catch (error: any) {
         let errorMsg: string;
         if (error instanceof z.ZodError) {
@@ -383,6 +391,8 @@ async function callTool(name: string, args: any) {
         } else {
             errorMsg = error.message;
         }
+        errorMsg = withRecoveryHint(errorMsg, { sync: args?.sync === true, credentialVars: CREDENTIAL_VARS });
+        // Redaction runs last, over the hint too.
         errorMsg = redactSecrets(errorMsg);
         log('error', `Tool ${name} failed`, { error: errorMsg });
         return { content: [{ type: "text", text: `Error: ${errorMsg}` }], isError: true };

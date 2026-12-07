@@ -5,6 +5,32 @@ the installers print it, and a local install records it in `.pixelz/VERSION`.
 
 To update an existing install: `git pull`, then re-run the installer with the same choices.
 
+## 2.3.0 — 2026-12-07
+
+MCP tool results and descriptions reworked along published guidance for agent-facing tools
+(Anthropic's "Writing effective tools for agents", the MCP tools specification).
+
+- **Python MCP servers no longer send each result twice.** Their `-> str` tools made the SDK
+  advertise an `outputSchema` and repeat the whole payload as one escaped JSON string in
+  `structuredContent`. They now return plain text, as the Node.js servers always have.
+- **Results are compact JSON** (no indentation), and Platform results drop the empty
+  `"ErrorCode": "NoError", "Message": ""` envelope.
+- **Results carry a `next_step`** when the outcome calls for one: a queued Automation job (check
+  once later, never loop), job status (still processing / done / failed; a finished trimap is
+  passed on as `trimapUrl`), a new Platform order, image status (statuses 12, 90 and 95 need the
+  user; finished; in production; delivery failed), and a full `list_images` page (fetch the next).
+- **Errors end with a `Next step:` recovery line** for missing or rejected credentials (check
+  `.env`, never ask for a key in the chat), HTTP 403/404/429/5xx, timeouts (with `sync=true`:
+  retry async; otherwise: don't resubmit a billable job without asking) and network failures.
+  Secret redaction still runs last, over the whole message.
+- **Rejected Platform credentials are `[AUTH_ERROR]`** instead of
+  `[API_ERROR] InvalidCustomerInformation` — in the MCP servers and in the Platform CLIs.
+- **Every tool parameter has a description**, taken from the API reference, and the Node.js
+  and Python servers now advertise word-for-word identical descriptions; the tool-parity test
+  compares them and fails if either server advertises an `outputSchema`. Guidance repeated in
+  five Automation descriptions moved into the results, and the Automation `model_crop`
+  description no longer repeats the 17 landmarks its enum already lists.
+
 ## 2.2.0 — 2026-11-16
 
 - **Minimum versions raised: Node.js 24.11 and Python 3.12** (were 22.21 and 3.10). Python 3.10

@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../.
 import pixelz_common
 from pixelz_common import (
     validate_id, is_read_timeout as _is_read_timeout, is_url, HEX_COLOR, CROP_LOCATIONS, UPLOAD_UNAVAILABLE,
-    validate_required_str as _validate_required_str, validate_hex_color as _validate_hex_color)
+    validate_required_str as _validate_required_str, validate_hex_color as _validate_hex_color,
+    tool_result_text, automation_next_step, with_recovery_hint)
 
 pixelz_common.load_env(__file__)
 
@@ -39,6 +40,7 @@ CREATES_JOB = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempot
 AUTH_URL = 'https://id.pixelz.com/realms/pixelz-automations/protocol/openid-connect/token'
 BASE_URL = 'https://automation-api.pixelz.com/v1'
 REQUEST_TIMEOUT = 90
+CREDENTIAL_VARS = 'PIXELZ_AUTOMATION_CLIENT_ID and PIXELZ_AUTOMATION_CLIENT_SECRET'
 
 _session = pixelz_common.make_session()
 
@@ -99,7 +101,7 @@ def api_headers(token, sync=False):
         h['Respond-Mode'] = 'async'
     return h
 
-def _format_error(tool_name, e):
+def _format_error(tool_name, e, sync=False):
     """Format errors with categorized prefixes matching Node.js MCP parity."""
     if isinstance(e, requests.exceptions.Timeout):
         msg = f"[TIMEOUT] Request timed out after {REQUEST_TIMEOUT} seconds"
@@ -120,6 +122,8 @@ def _format_error(tool_name, e):
         msg = f"[VALIDATION_ERROR] {e}"
     else:
         msg = str(e)
+    msg = with_recovery_hint(msg, CREDENTIAL_VARS, sync)
+    # Redaction runs last, over the hint too.
     msg = redact_secrets(msg)
     log('error', f'{tool_name} failed', {'error': msg})
     # No "Error: " prefix: the SDK already reports a ToolError as "Error executing tool <name>: ...".
@@ -189,14 +193,32 @@ COLOR_MARKER_JSON_SCHEMA = {
     "additionalProperties": False,
 }
 
-# json_schema_extra advertises the enum without pydantic rejecting first, so the check in the tool keeps the [VALIDATION_ERROR] contract.
-CropLocation = Annotated[str, Field(json_schema_extra={"enum": list(CROP_LOCATIONS)})]
+# structured_output=False on every tool: with `-> str` the SDK would otherwise advertise an
+# outputSchema and repeat the whole payload as one escaped string in structuredContent, which
+# the Node servers never send.
 
-@mcp.tool(annotations=CREATES_JOB)
-def remove_background(imagePath: Annotated[str, Field(description="Local file path or public URL")], backgroundColor: Annotated[str, Field(description="Hex color for replacement background (e.g. #FFFFFF). Mutually exclusive with transparentBackground.")] = None, transparentBackground: Annotated[bool, Field(description="Return a transparent PNG. Defaults to true if backgroundColor is not set.")] = None,
-                      featherWidth: Annotated[float, Field(description="Soften subject edges. 0\u20131 = sharp, >1 = soft.")] = None, trimapUrl: Annotated[str, Field(description="URL of a trimap for improved edge quality. Generate one first with create_trimap.")] = None, callbackUrl: Annotated[str, Field(description="Webhook URL to receive result notification.")] = None,
-                      sync: Annotated[bool, Field(description="Run synchronously. Only use if user explicitly requests it \u2014 may time out on large images.")] = False) -> str:
-    """AI-powered background removal. Billed: 100 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30-60 seconds; call get_job_status once to check, never in a loop. featherWidth softens edges (0-1=sharp, >1=soft). Pass trimapUrl from create_trimap for complex edges. Set sync=True only if the user explicitly requests it (risk of timeout)."""
+# Descriptions are shared word for word with the Node server; tests/node/platform/toolParity.test.ts compares them.
+IMAGE_PATH_DESC = "Local file path (JPG, JPEG, PNG or WEBP; uploaded automatically) or public image URL."
+CALLBACK_DESC = "Webhook URL that receives the job result when processing finishes."
+SYNC_DESC = "Wait for the result instead of returning a job_id. Only if the user explicitly asks: it can time out on large images."
+TRIMAP_DESC = "URL of a trimap, for better edges on hair, fur or transparent areas: result.result_image_url of a completed create_trimap job."
+
+ImagePath = Annotated[str, Field(description=IMAGE_PATH_DESC)]
+Callback = Annotated[str, Field(description=CALLBACK_DESC)]
+Sync = Annotated[bool, Field(description=SYNC_DESC)]
+TrimapUrl = Annotated[str, Field(description=TRIMAP_DESC)]
+
+# json_schema_extra advertises the enum without pydantic rejecting first, so the check in the tool keeps the [VALIDATION_ERROR] contract.
+def _crop_location(description):
+    return Annotated[str, Field(description=description, json_schema_extra={"enum": list(CROP_LOCATIONS)})]
+
+@mcp.tool(annotations=CREATES_JOB, structured_output=False)
+def remove_background(imagePath: ImagePath,
+                      backgroundColor: Annotated[str, Field(description="Replacement background as a hex colour like #FFFFFF. Mutually exclusive with transparentBackground=true.")] = None,
+                      transparentBackground: Annotated[bool, Field(description="Return a transparent PNG. Defaults to true when backgroundColor is not set.")] = None,
+                      featherWidth: Annotated[float, Field(description="Soften subject edges: 0-1 = sharp, >1 = soft.")] = None,
+                      trimapUrl: TrimapUrl = None, callbackUrl: Callback = None, sync: Sync = False) -> str:
+    """AI background removal, to a transparent PNG or a solid colour. Billed: 100 tokens per job. Async by default: returns a job_id to check with get_job_status. Set sync=true only if the user explicitly asks for it."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         _validate_hex_color(backgroundColor, 'backgroundColor')
@@ -220,16 +242,17 @@ def remove_background(imagePath: Annotated[str, Field(description="Local file pa
         }.items() if v is not None}
         r = _session.post(f"{BASE_URL}/images/remove-background", json=payload, headers=api_headers(token, sync), timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
-        raise ToolError(_format_error('remove_background', e)) from e
+        raise ToolError(_format_error('remove_background', e, sync)) from e
 
-@mcp.tool(annotations=CREATES_JOB)
-def color_matching(imagePath: Annotated[str, Field(description="Local file path or public URL")],
+@mcp.tool(annotations=CREATES_JOB, structured_output=False)
+def color_matching(imagePath: ImagePath,
                    colorMarkers: Annotated[list, Field(description="Array of marker objects. Each requires x_coordinate, y_coordinate, and exactly one of swatch_color_code (hex) or swatch_image (object with swatch_image_url, x_coordinate, y_coordinate).",
                                                        json_schema_extra={"minItems": 1, "items": COLOR_MARKER_JSON_SCHEMA})],
-                   callbackUrl: str = None, sync: Annotated[bool, Field(description="Run synchronously. Only use if user explicitly requests it.")] = False) -> str:
-    """AI-powered color correction. Billed: 100 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30-60 seconds; call get_job_status once to check, never in a loop. Only set sync=true if the user explicitly requests it."""
+                   callbackUrl: Callback = None, sync: Sync = False) -> str:
+    """AI colour correction: makes sampled points of the image match target colours or swatch images. Billed: 100 tokens per job. Async by default: returns a job_id to check with get_job_status. Set sync=true only if the user explicitly asks for it."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         _validate_color_markers(colorMarkers)
@@ -239,14 +262,15 @@ def color_matching(imagePath: Annotated[str, Field(description="Local file path 
         payload = {k: v for k, v in {'image_url': url, 'color_markers': colorMarkers, 'callback_url': callbackUrl}.items() if v is not None}
         r = _session.post(f"{BASE_URL}/images/color-matching", json=payload, headers=api_headers(token, sync), timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
-        raise ToolError(_format_error('color_matching', e)) from e
+        raise ToolError(_format_error('color_matching', e, sync)) from e
 
-@mcp.tool(annotations=CREATES_JOB)
-def create_mask(imagePath: Annotated[str, Field(description="Local file path or public URL")], featherWidth: Annotated[float, Field(description="Soften mask edges. 0\u20131 = sharp, >1 = soft.")] = None, trimapUrl: Annotated[str, Field(description="URL of a trimap for improved accuracy on complex edges.")] = None, callbackUrl: str = None,
-                sync: Annotated[bool, Field(description="Run synchronously. Only use if user explicitly requests it.")] = False) -> str:
-    """Generate a greyscale silhouette mask (white=subject, black=background). Billed: 100 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30-60 seconds; call get_job_status once to check, never in a loop. Set sync=True only if the user explicitly requests it."""
+@mcp.tool(annotations=CREATES_JOB, structured_output=False)
+def create_mask(imagePath: ImagePath, featherWidth: Annotated[float, Field(description="Soften mask edges: 0-1 = sharp, >1 = soft.")] = None,
+                trimapUrl: TrimapUrl = None, callbackUrl: Callback = None, sync: Sync = False) -> str:
+    """Generate a greyscale silhouette mask (white=subject, black=background). Billed: 100 tokens per job. Async by default: returns a job_id to check with get_job_status. Set sync=true only if the user explicitly asks for it."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         if featherWidth is not None and featherWidth < 0:
@@ -257,13 +281,14 @@ def create_mask(imagePath: Annotated[str, Field(description="Local file path or 
         payload = {k: v for k, v in {'image_url': url, 'feather_width': featherWidth, 'trimap_url': trimapUrl, 'callback_url': callbackUrl}.items() if v is not None}
         r = _session.post(f"{BASE_URL}/images/create-mask", json=payload, headers=api_headers(token, sync), timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
-        raise ToolError(_format_error('create_mask', e)) from e
+        raise ToolError(_format_error('create_mask', e, sync)) from e
 
-@mcp.tool(annotations=CREATES_JOB)
-def create_trimap(imagePath: Annotated[str, Field(description="Local file path or public URL")], callbackUrl: str = None, sync: Annotated[bool, Field(description="Run synchronously. Only use if user explicitly requests it.")] = False) -> str:
-    """Generate a trimap for complex subjects (hair, fur, transparent edges). Billed: 50 tokens per job. Default: async — returns job_id. Pass result trimapUrl to remove_background or create_mask for higher quality edges. Set sync=True only if the user explicitly requests it."""
+@mcp.tool(annotations=CREATES_JOB, structured_output=False)
+def create_trimap(imagePath: ImagePath, callbackUrl: Callback = None, sync: Sync = False) -> str:
+    """Generate a trimap for complex subjects (hair, fur, transparent edges), to pass as trimapUrl to remove_background or create_mask. Billed: 50 tokens per job. Async by default: returns a job_id to check with get_job_status. Set sync=true only if the user explicitly asks for it."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         log('info', 'Tool called: create_trimap')
@@ -272,14 +297,16 @@ def create_trimap(imagePath: Annotated[str, Field(description="Local file path o
         payload = {k: v for k, v in {'image_url': url, 'callback_url': callbackUrl}.items() if v is not None}
         r = _session.post(f"{BASE_URL}/images/create-trimap", json=payload, headers=api_headers(token, sync), timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
-        raise ToolError(_format_error('create_trimap', e)) from e
+        raise ToolError(_format_error('create_trimap', e, sync)) from e
 
-@mcp.tool(annotations=CREATES_JOB)
-def model_crop(imagePath: Annotated[str, Field(description="Local file path or public URL")], topCropLocation: CropLocation = None, bottomCropLocation: CropLocation = None,
-               callbackUrl: str = None, sync: Annotated[bool, Field(description="Run synchronously. Only use if user explicitly requests it.")] = False) -> str:
-    """Crop a model photograph using anatomical landmarks. At least one of topCropLocation / bottomCropLocation is required. Billed: 10 tokens per job. Default: async — returns job_id immediately. Most jobs finish in 30-60 seconds; call get_job_status once to check, never in a loop. Valid locations: eye_higher, below_eye, btw_eye_and_nose, below_nose, between_nose_and_mouth, below_mouth, below_chin, chest, at_elbow_higher, at_elbow_lower, waist, below_buttock, main_body_axis, mid_thigh, above_knee, at_knee, below_knee. Set sync=True only if the user explicitly requests it."""
+@mcp.tool(annotations=CREATES_JOB, structured_output=False)
+def model_crop(imagePath: ImagePath, topCropLocation: _crop_location("Landmark where the top edge of the crop goes.") = None,
+               bottomCropLocation: _crop_location("Landmark where the bottom edge of the crop goes.") = None,
+               callbackUrl: Callback = None, sync: Sync = False) -> str:
+    """Crop a model photograph at anatomical landmarks. At least one of topCropLocation / bottomCropLocation is required. Billed: 10 tokens per job. Async by default: returns a job_id to check with get_job_status. Set sync=true only if the user explicitly asks for it."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         _validate_crop_location(topCropLocation, 'topCropLocation')
@@ -293,30 +320,33 @@ def model_crop(imagePath: Annotated[str, Field(description="Local file path or p
         payload = {k: v for k, v in {'image_url': url, 'top_crop_location': topCropLocation, 'bottom_crop_location': bottomCropLocation, 'callback_url': callbackUrl}.items() if v is not None}
         r = _session.post(f"{BASE_URL}/images/model-crop", json=payload, headers=api_headers(token, sync), timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
-        raise ToolError(_format_error('model_crop', e)) from e
+        raise ToolError(_format_error('model_crop', e, sync)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def get_job_status(jobId: str) -> str:
-    """Check the status of any async Automation job (free). Most jobs finish in 30-60 seconds; large images can take several minutes. Call this once per check — never loop on it, since you cannot wait out an interval mid-turn. Read status.status_name: Created/ReadyForProcess/Processing = still working, report status and check again later; Completed or Delivered = result.result_image_url is ready; Failed = report the error to the user and ask whether to resubmit."""
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def get_job_status(jobId: Annotated[str, Field(description="The job_id returned when the job was created.")]) -> str:
+    """Check the status and result of an Automation job (free). Most jobs finish in 30-60 seconds; large images can take several minutes. Call it once per check, never in a loop: you cannot wait out an interval mid-turn. The result's next_step says what to do with the status."""
     try:
         validate_id(jobId, 'jobId')
         log('info', 'Tool called: get_job_status', {'jobId': jobId})
         r = _session.get(f"{BASE_URL}/images/jobs/{jobId}/status", headers={'Authorization': f'Bearer {get_token()}'}, timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
         raise ToolError(_format_error('get_job_status', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
 def get_webhook_public_key() -> str:
     """Retrieve the ECDSA public key used to verify Pixelz Automation webhook payload signatures. Store this key in your application to validate incoming webhook requests."""
     try:
         log('info', 'Tool called: get_webhook_public_key')
         r = _session.get(f"{BASE_URL}/webhook/public-keys", headers={'Authorization': f'Bearer {get_token()}'}, timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        return json.dumps(r.json(), indent=2)
+        data = r.json()
+        return tool_result_text(data, automation_next_step(data))
     except Exception as e:
         raise ToolError(_format_error('get_webhook_public_key', e)) from e
 

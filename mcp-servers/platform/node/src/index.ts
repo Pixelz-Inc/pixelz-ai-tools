@@ -5,7 +5,8 @@ import path from "path";
 import { fileURLToPath } from 'url';
 import { z } from "zod";
 import { UploadFile, validateId, loadEnv, createRedactor, createLogger, createHttp, resolveLocalFile, readPackageVersion, isUrl,
-    resolveStatus, checkApiError, parsePlatformPresign, PLATFORM_UPLOAD_EXTENSIONS, HEX_COLOR } from '../../../../shared/node/pixelz-common.js';
+    resolveStatus, checkApiError, parsePlatformPresign, PLATFORM_UPLOAD_EXTENSIONS, HEX_COLOR,
+    platformNextStep, toolResultText, withRecoveryHint } from '../../../../shared/node/pixelz-common.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 loadEnv(path.resolve(__dirname, '../../../../.env'));
@@ -14,6 +15,7 @@ const readRepoVersion = (): string => readPackageVersion(path.resolve(__dirname,
 
 const BASE_URL = 'https://api.pixelz.com/REST.svc/JSON';
 const REQUEST_TIMEOUT = 90000;
+const CREDENTIAL_VARS = 'PIXELZ_PLATFORM_EMAIL and PIXELZ_PLATFORM_API_KEY';
 
 const redactSecrets = createRedactor({
     envKeys: ['PIXELZ_PLATFORM_API_KEY', 'PIXELZ_PLATFORM_EMAIL'],
@@ -50,6 +52,22 @@ const READ_ONLY = { readOnlyHint: true, openWorldHint: true } as const;
 const CREATES_ORDER = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } as const;
 const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
 
+const IMAGE_PATH_DESC = "Local file path (image files only; uploaded automatically) or public URL of the image.";
+const TICKET_DESC = "ImageTicket GUID returned by upload_image, white_glove_service or stack_image.";
+const OWN_ID_DESC = "Your own ID for the image (the customerImageId given at upload).";
+const CALLBACK_DESC = "Webhook URL called when the image is processed.";
+const CUSTOMER_IMAGE_ID_DESC = "Your own ID for this image; Pixelz returns it in webhooks.";
+const PRODUCT_ID_DESC = "Groups images of the same product into one package, so Pixelz keeps their quality consistent.";
+const FOLDER_DESC = "Folder name passed to Pixelz, for workflows triggered by folder.";
+const DEADLINE_DESC = "Deadline in UTC as yyyy-MM-dd HH:mm:ss; at least the account's minimum deadline (default 24 hours) in the future.";
+const MARKUP_DESC = "Public URL of a copy of the image annotated to show the editor what is needed.";
+const COLOR_REFERENCE_DESC = "Public URL of a reference image or swatch for colour matching.";
+const TEMPLATE_ID_DESC = "Numeric specification ID. Use list_templates to find the right one.";
+const PAGE_DESC = "Page number, starting at 1 (default 1).";
+const STATUS_FILTER_DESC = "Numeric status code (see get_image_status), or an alias: new, in production, production finished, delivered.";
+const DATE_DESC = "Date as YYYY-MM-DD.";
+const extraImage = (n: string) => ({ type: "string", description: `Public URL of the ${n} source image, for combining images.` }) as const;
+
 const TOOLS = [
             {
                 name: "list_templates",
@@ -61,54 +79,55 @@ const TOOLS = [
                 name: "get_template_detail",
                 description: "Get the full technical configuration of a specific Pixelz template, including output format, background type, margins, alignment, and price per image.",
                 annotations: READ_ONLY,
-                inputSchema: { type: "object", properties: { templateId: { type: "string", description: "Numeric template ID from list_templates" } }, required: ["templateId"] }
+                inputSchema: { type: "object", properties: { templateId: { type: "string", description: "Numeric template ID from list_templates." } }, required: ["templateId"] }
             },
             {
                 name: "upload_image",
-                description: "Submit an image for professional manual retouching on the Pixelz Platform. Creates a billable retouching order. Accepts a local file path (images only) or public URL — local files are uploaded to S3 automatically. Returns an ImageTicket GUID; use get_image_status to track progress.",
+                description: "Submit an image for professional manual retouching on the Pixelz Platform. Creates a billable retouching order. Accepts a local image file (uploaded automatically) or a public URL. Returns an ImageTicket GUID; use get_image_status to track progress.",
                 annotations: CREATES_ORDER,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL of the primary image" },
-                        templateId: { type: "string", description: "Numeric specification ID. Use list_templates to find the right one." },
-                        imageURL2: { type: "string" }, imageURL3: { type: "string" },
-                        imageURL4: { type: "string" }, imageURL5: { type: "string" },
-                        colorReferenceFileURL: { type: "string" },
-                        imageCallbackURL: { type: "string", description: "Webhook URL for completion notification" },
-                        customerImageId: { type: "string" },
-                        productId: { type: "string" },
-                        customerFolder: { type: "string" },
-                        imageDeadlineDateTimeUTC: { type: "string", description: "yyyy-MM-dd HH:mm:ss, must be at least 24h in future" },
-                        comment: { type: "string", description: "Instructions for the retouching expert" },
-                        markupImageUrl: { type: "string" },
-                        swatchImageURL: { type: "string" },
-                        swatchColorCode: { type: "string", pattern: HEX_COLOR.source, description: "Hex color like #FFFFFF" },
-                        markerX: { type: "integer" }, markerY: { type: "integer" },
-                        outputFileName: { type: "string" },
-                        customerImageColorID: { type: "string" },
-                        colorwayIds: { type: "array", items: { type: "number" }, description: "Array of color library IDs from add_color_library" }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        templateId: { type: "string", description: TEMPLATE_ID_DESC },
+                        imageURL2: extraImage("2nd"), imageURL3: extraImage("3rd"),
+                        imageURL4: extraImage("4th"), imageURL5: extraImage("5th"),
+                        colorReferenceFileURL: { type: "string", description: COLOR_REFERENCE_DESC },
+                        imageCallbackURL: { type: "string", description: CALLBACK_DESC },
+                        customerImageId: { type: "string", description: CUSTOMER_IMAGE_ID_DESC },
+                        productId: { type: "string", description: PRODUCT_ID_DESC },
+                        customerFolder: { type: "string", description: FOLDER_DESC },
+                        imageDeadlineDateTimeUTC: { type: "string", description: DEADLINE_DESC },
+                        comment: { type: "string", description: "Instructions for the retouching expert." },
+                        markupImageUrl: { type: "string", description: MARKUP_DESC },
+                        swatchImageURL: { type: "string", description: "Colour change: public URL of a swatch image showing the target colour." },
+                        swatchColorCode: { type: "string", pattern: HEX_COLOR.source, description: "Colour change: target colour as a hex code like #FFFFFF." },
+                        markerX: { type: "integer", description: "Colour change: horizontal pixel position on the image where the change applies." },
+                        markerY: { type: "integer", description: "Colour change: vertical pixel position on the image where the change applies." },
+                        outputFileName: { type: "string", description: "Colour change: file name of the output image." },
+                        customerImageColorID: { type: "string", description: "Colour change: your own ID for this colour version; Pixelz returns it in webhooks." },
+                        colorwayIds: { type: "array", items: { type: "number" }, description: "Colour library IDs returned by add_color_library." }
                     },
                     required: ["imagePath", "templateId"]
                 }
             },
             {
                 name: "white_glove_service",
-                description: "Submit an image for retouching when you don't know which template to use. A Pixelz specialist manually reviews and selects the best settings. Creates a billable retouching order. Accepts local file path or public URL.",
+                description: "Submit an image for retouching when you don't know which template to use. A Pixelz specialist manually reviews and selects the best settings. Creates a billable retouching order. Accepts a local image file (uploaded automatically) or a public URL.",
                 annotations: CREATES_ORDER,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
-                        comment: { type: "string", description: "Instructions or context for the specialist" },
-                        markupImageUrl: { type: "string" },
-                        imageURL2: { type: "string" }, imageURL3: { type: "string" },
-                        imageURL4: { type: "string" }, imageURL5: { type: "string" },
-                        colorReferenceFileURL: { type: "string" },
-                        customerImageId: { type: "string" },
-                        productId: { type: "string" },
-                        customerFolder: { type: "string" },
-                        imageCallbackURL: { type: "string" }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        comment: { type: "string", description: "Instructions or context for the specialist." },
+                        markupImageUrl: { type: "string", description: MARKUP_DESC },
+                        imageURL2: extraImage("2nd"), imageURL3: extraImage("3rd"),
+                        imageURL4: extraImage("4th"), imageURL5: extraImage("5th"),
+                        colorReferenceFileURL: { type: "string", description: COLOR_REFERENCE_DESC },
+                        customerImageId: { type: "string", description: CUSTOMER_IMAGE_ID_DESC },
+                        productId: { type: "string", description: PRODUCT_ID_DESC },
+                        customerFolder: { type: "string", description: FOLDER_DESC },
+                        imageCallbackURL: { type: "string", description: CALLBACK_DESC }
                     },
                     required: ["imagePath"]
                 }
@@ -120,59 +139,59 @@ const TOOLS = [
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagePath: { type: "string", description: "Local file path or public URL" },
-                        templateId: { type: "string" },
-                        customerImageId: { type: "string" },
-                        productId: { type: "string", description: "Must be identical across all parts of the same stack" },
-                        customerFolder: { type: "string" },
-                        imageDeadlineDateTimeUTC: { type: "string" },
-                        imageCallbackURL: { type: "string" }
+                        imagePath: { type: "string", description: IMAGE_PATH_DESC },
+                        templateId: { type: "string", description: TEMPLATE_ID_DESC },
+                        customerImageId: { type: "string", description: CUSTOMER_IMAGE_ID_DESC },
+                        productId: { type: "string", description: "Must be identical across all parts of the same stack." },
+                        customerFolder: { type: "string", description: FOLDER_DESC },
+                        imageDeadlineDateTimeUTC: { type: "string", description: DEADLINE_DESC },
+                        imageCallbackURL: { type: "string", description: CALLBACK_DESC }
                     },
                     required: ["imagePath"]
                 }
             },
             {
                 name: "get_image_status",
-                description: "Get the processing status of an uploaded image. Codes: 10 new, 12 download failed, 20 awaiting payment (deprecated), 30 ready for production, 40 returned for production, 60 in production, 62 assigned to editor, 64 downloaded by editor, 66 quality assurance, 70 finished (ready for download), 72/74/76 delivery attempt 1/2/3 failed, 78 delivery failed, 80 delivered, 90 rejected by Pixelz, 95 awaiting your reply, 100 closed, 0 deleted by user, 999 deleted by cleanup. 12, 90 and 95 need user action: tell the user, do not retry. A non-empty FinalImagesURL means a result is downloadable.",
+                description: "Get the processing status of an image. The result carries StatusId, StatusName and FinalImagesURL, and its next_step says what to do. Status codes (also used by the list_images and count_images filters): 10 new, 12 download failed, 20 awaiting payment (deprecated), 30 ready for production, 40 returned for production, 60 in production, 62 assigned to editor, 64 downloaded by editor, 66 quality assurance, 70 finished (ready for download), 72/74/76 delivery attempt 1/2/3 failed, 78 delivery failed, 80 delivered, 90 rejected by Pixelz, 95 awaiting your reply, 100 closed, 0 deleted by user, 999 deleted by cleanup.",
                 annotations: READ_ONLY,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imageTicket: { type: "string", description: "GUID returned by upload_image or white_glove_service" },
-                        customerImageId: { type: "string" }
+                        imageTicket: { type: "string", description: TICKET_DESC },
+                        customerImageId: { type: "string", description: OWN_ID_DESC }
                     },
                     required: ["imageTicket"]
                 }
             },
             {
                 name: "list_images",
-                description: "Search and list images in the account with optional filters. Returns ticket IDs, statuses, and dates. Status accepts any numeric code (see get_image_status); only new/in production/production finished/delivered are aliases for 10/60/70/80.",
+                description: "Search and list images in the account with optional filters. Returns ticket IDs, statuses, and dates, one page at a time.",
                 annotations: READ_ONLY,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imageStatus: { type: "string", description: "Filter by numeric status code, or alias: new, in production, production finished, delivered" },
-                        excludeImageStatus: { type: "string", description: "Exclude by status code or name" },
-                        productId: { type: "string" },
-                        fromDate: { type: "string", description: "YYYY-MM-DD" },
-                        toDate: { type: "string", description: "YYYY-MM-DD" },
-                        page: { type: "number" },
-                        imagesPerPage: { type: "number", maximum: 100, description: "Max 100" },
-                        sortBy: { type: "string", enum: ["id", "date", "status"] },
-                        isDescending: { type: "string", enum: ["true", "false"] }
+                        imageStatus: { type: "string", description: `Only images with this status. ${STATUS_FILTER_DESC}` },
+                        excludeImageStatus: { type: "string", description: `Leave out images with this status. ${STATUS_FILTER_DESC}` },
+                        productId: { type: "string", description: "Only images with this productId." },
+                        fromDate: { type: "string", description: DATE_DESC },
+                        toDate: { type: "string", description: DATE_DESC },
+                        page: { type: "number", description: PAGE_DESC },
+                        imagesPerPage: { type: "number", maximum: 100, description: "Images per page (default 10, max 100)." },
+                        sortBy: { type: "string", enum: ["id", "date", "status"], description: "Field to sort by." },
+                        isDescending: { type: "string", enum: ["true", "false"], description: "\"true\" sorts in descending order." }
                     }
                 }
             },
             {
                 name: "count_images",
-                description: "Get a count of images matching the given filters. Faster than list_images when you only need a total number. Status accepts any numeric code (see get_image_status); only new/in production/production finished/delivered are aliases for 10/60/70/80.",
+                description: "Get a count of images matching the given filters. Faster than list_images when you only need a total number.",
                 annotations: READ_ONLY,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imageStatus: { type: "string", description: "Filter by numeric status code, or alias: new, in production, production finished, delivered" },
-                        fromDate: { type: "string", description: "YYYY-MM-DD" },
-                        toDate: { type: "string", description: "YYYY-MM-DD" }
+                        imageStatus: { type: "string", description: `Only images with this status. ${STATUS_FILTER_DESC}` },
+                        fromDate: { type: "string", description: DATE_DESC },
+                        toDate: { type: "string", description: DATE_DESC }
                     }
                 }
             },
@@ -180,7 +199,7 @@ const TOOLS = [
                 name: "list_product_ids",
                 description: "List product IDs with completion statistics (TodoCount vs DoneCount). Useful for tracking whether an entire product batch has been fully retouched.",
                 annotations: READ_ONLY,
-                inputSchema: { type: "object", properties: { page: { type: "number" }, perPage: { type: "number" } } }
+                inputSchema: { type: "object", properties: { page: { type: "number", description: PAGE_DESC }, perPage: { type: "number", description: "Product IDs per page (default 10, max 100)." } } }
             },
             {
                 name: "delete_image",
@@ -189,8 +208,8 @@ const TOOLS = [
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imageTicket: { type: "string" },
-                        customerImageId: { type: "string" }
+                        imageTicket: { type: "string", description: `${TICKET_DESC} To identify the image by customerImageId instead, pass "nonticket".` },
+                        customerImageId: { type: "string", description: OWN_ID_DESC }
                     },
                     required: ["imageTicket"]
                 }
@@ -202,10 +221,10 @@ const TOOLS = [
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imageTicket: { type: "string" },
-                        comment: { type: "string", description: "Clear description of what needs fixing — sent directly to the retouching expert" },
-                        markupImageUrl: { type: "string", description: "URL to an annotated image showing exactly what needs correcting" },
-                        customerImageId: { type: "string" }
+                        imageTicket: { type: "string", description: TICKET_DESC },
+                        comment: { type: "string", description: "Clear description of what needs fixing; sent directly to the retouching expert." },
+                        markupImageUrl: { type: "string", description: "Public URL of an annotated image showing exactly what needs correcting." },
+                        customerImageId: { type: "string", description: OWN_ID_DESC }
                     },
                     required: ["imageTicket", "comment"]
                 }
@@ -223,21 +242,21 @@ const TOOLS = [
                 inputSchema: {
                     type: "object",
                     properties: {
-                        fromDate: { type: "string", description: "YYYY-MM-DD" },
-                        toDate: { type: "string", description: "YYYY-MM-DD" },
-                        page: { type: "number" },
-                        returnUrl: { type: "string", description: "Redirect URL after payment completion" }
+                        fromDate: { type: "string", description: DATE_DESC },
+                        toDate: { type: "string", description: DATE_DESC },
+                        page: { type: "number", description: "Page number, starting at 1 (default 1); 50 invoices per page." },
+                        returnUrl: { type: "string", description: "Redirect URL after payment completion." }
                     }
                 }
             },
             {
                 name: "add_color_library",
-                description: "Register color reference images (swatches) for use with color matching. Returns colorwayIds that can be passed to upload_image. Accepts local file paths or public URLs — local files are uploaded to S3 automatically.",
+                description: "Register colour reference images (swatches) for use with colour matching. Returns colorwayIds that can be passed to upload_image. Accepts local image files (uploaded automatically) or public URLs.",
                 annotations: CREATES_ORDER,
                 inputSchema: {
                     type: "object",
                     properties: {
-                        imagesPath: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1, description: "Array of local file paths or public URLs of color swatch images" }
+                        imagesPath: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1, description: "Local file paths or public URLs of colour swatch images." }
                     },
                     required: ["imagesPath"]
                 }
@@ -443,7 +462,7 @@ async function callTool(name: string, args: any) {
         }
         checkApiError(response.data);
         log('info', `Tool ${name} succeeded`);
-        return { content: [{ type: "text", text: JSON.stringify(response.data, null, 2) }] };
+        return { content: [{ type: "text", text: toolResultText(response.data, platformNextStep(name, response.data, args)) }] };
     } catch (error: any) {
         let errorMsg: string;
         if (error instanceof z.ZodError) {
@@ -460,6 +479,8 @@ async function callTool(name: string, args: any) {
         } else {
             errorMsg = error.message;
         }
+        errorMsg = withRecoveryHint(errorMsg, { credentialVars: CREDENTIAL_VARS });
+        // Redaction runs last, over the hint too.
         errorMsg = redactSecrets(errorMsg);
         log('error', `Tool ${name} failed`, { error: errorMsg });
         return { content: [{ type: "text", text: `Error: ${errorMsg}` }], isError: true };

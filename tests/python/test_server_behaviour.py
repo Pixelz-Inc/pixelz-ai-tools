@@ -110,7 +110,9 @@ def test_format_error_does_not_double_prefix_categorized_value_errors(loader, en
     with patch.dict(os.environ, env, clear=False):
         mod = loader()
         assert mod._format_error('t', ValueError('[VALIDATION_ERROR] jobId is required')) == '[VALIDATION_ERROR] jobId is required'
-        assert mod._format_error('t', ValueError('[AUTH_ERROR] nope')) == '[AUTH_ERROR] nope'
+        auth = mod._format_error('t', ValueError('[AUTH_ERROR] nope'))
+        assert auth.split('\n')[0] == '[AUTH_ERROR] nope'
+        assert 'Never ask the user to paste a key into the chat.' in auth
         assert mod._format_error('t', ValueError('plain')) == '[VALIDATION_ERROR] plain'
 
 
@@ -326,7 +328,10 @@ def test_descriptions_carry_status_codes_and_cost():
     platform = {t.name: t.description for t in asyncio.run(load_platform_server().mcp.list_tools())}
     for code in ('12 download failed', '90 rejected by Pixelz', '95 awaiting your reply', 'FinalImagesURL'):
         assert code in platform['get_image_status']
-    assert 'any numeric code' in platform['list_images'] and 'any numeric code' in platform['count_images']
+    # The codes are listed once, in get_image_status; the status filters point there.
+    tools = {t.name: t for t in asyncio.run(load_platform_server().mcp.list_tools())}
+    for name in ('list_images', 'count_images'):
+        assert 'see get_image_status' in tools[name].input_schema['properties']['imageStatus']['description'], name
     for name in ('upload_image', 'white_glove_service', 'stack_image'):
         assert 'billable' in platform[name], name
     automation = {t.name: t.description for t in asyncio.run(load_automation_server().mcp.list_tools())}
@@ -344,3 +349,66 @@ def test_logging_records_identifiers_only(tmp_path):
             mod.reject_image(imageTicket='T-1', comment='SECRET-COMMENT', markupImageUrl='https://private.example/m.png')
     text = log_file.read_text()
     assert 'T-1' in text and 'SECRET-COMMENT' not in text and 'private.example' not in text
+
+
+# --- agent-facing results ------------------------------------------------------------------------
+
+@patch.dict(os.environ, {**PLATFORM_ENV, **AUTOMATION_ENV}, clear=False)
+@pytest.mark.parametrize('loader', [load_platform_server, load_automation_server])
+def test_tools_return_text_only_with_no_structured_copy(loader):
+    """With `-> str` the SDK used to advertise an outputSchema and repeat the whole payload as an
+    escaped string in structuredContent; the Node servers never did."""
+    mod = loader()
+    tools = asyncio.run(mod.mcp.list_tools())
+    assert tools and all(t.output_schema is None for t in tools)
+
+
+@patch.dict(os.environ, PLATFORM_ENV, clear=False)
+def test_platform_results_are_compact_with_a_next_step():
+    mod = load_platform_server()
+    body = {'ErrorCode': 'NoError', 'Message': '', 'ImageStatus': {'ImageTicket': 'abc', 'StatusId': 95, 'FinalImagesURL': []}}
+    with patch.object(mod._session, 'get', return_value=_ok(body)):
+        result = asyncio.run(mod.mcp.call_tool('get_image_status', {'imageTicket': 'abc'}))
+    assert result.structured_content is None
+    text = result.content[0].text
+    assert '\n' not in text
+    out = json.loads(text)
+    assert 'ErrorCode' not in out and out['ImageStatus']['StatusId'] == 95
+    assert 'waiting for a reply from the user' in out['next_step']
+
+
+@patch.dict(os.environ, PLATFORM_ENV, clear=False)
+def test_platform_rejected_credentials_are_an_auth_error_with_env_advice_and_no_key():
+    mod = load_platform_server()
+    with patch.object(mod._session, 'get', return_value=_ok({'ErrorCode': 'InvalidCustomerInformation', 'Message': 'Invalid key key123'})):
+        with pytest.raises(Exception) as exc:
+            mod.get_contact()
+    msg = str(exc.value)
+    assert msg.startswith('[AUTH_ERROR] Platform API rejected the credentials')
+    assert 'Next step: The credentials are missing or were rejected.' in msg
+    # Redaction runs after the hint is added, so an echoed key never reaches the agent.
+    assert 'key123' not in msg
+
+
+@patch.dict(os.environ, AUTOMATION_ENV, clear=False)
+def test_automation_credential_hint_survives_redaction():
+    # The redactor's client_id/client_secret pass must not mangle the variable names in the hint.
+    mod = load_automation_server()
+    assert 'check PIXELZ_AUTOMATION_CLIENT_ID and PIXELZ_AUTOMATION_CLIENT_SECRET in the Pixelz .env file' in mod._format_error('t', ValueError('[AUTH_ERROR] x'))
+
+
+@patch.dict(os.environ, AUTOMATION_ENV, clear=False)
+def test_automation_sync_timeout_suggests_async():
+    mod = load_automation_server()
+    mod._token_cache.update(token='t', expires_at=float('inf'))
+    try:
+        with patch.object(mod._session, 'post', side_effect=requests.exceptions.ReadTimeout()):
+            with pytest.raises(Exception) as sync_exc:
+                mod.create_trimap(imagePath='https://example.com/a.png', sync=True)
+            with pytest.raises(Exception) as async_exc:
+                mod.create_trimap(imagePath='https://example.com/a.png')
+    finally:
+        mod._token_cache.update(token=None, expires_at=0)
+    assert 'Retry without sync' in str(sync_exc.value)
+    assert 'Retry without sync' not in str(async_exc.value)
+    assert 'may still have completed' in str(async_exc.value)

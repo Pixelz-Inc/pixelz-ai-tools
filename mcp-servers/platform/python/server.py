@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../.
 import pixelz_common
 from pixelz_common import (
     validate_id, is_read_timeout as _is_read_timeout, is_url, check_api_error, resolve_status as _resolve_status,
-    validate_required_str as _validate_required_str, validate_hex_color as _validate_hex_color)
+    validate_required_str as _validate_required_str, validate_hex_color as _validate_hex_color,
+    tool_result_text, platform_next_step, with_recovery_hint)
 
 pixelz_common.load_env(__file__)
 
@@ -37,6 +38,7 @@ CREATES_ORDER = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idemp
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 BASE_URL = 'https://api.pixelz.com/REST.svc/JSON'
 REQUEST_TIMEOUT = 90
+CREDENTIAL_VARS = 'PIXELZ_PLATFORM_EMAIL and PIXELZ_PLATFORM_API_KEY'
 
 _session = pixelz_common.make_session()
 
@@ -104,6 +106,8 @@ def _format_error(tool_name, e):
         msg = f"[VALIDATION_ERROR] {e}"
     else:
         msg = str(e)
+    msg = with_recovery_hint(msg, CREDENTIAL_VARS)
+    # Redaction runs last, over the hint too.
     msg = redact_secrets(msg)
     log('error', f'{tool_name} failed', {'error': msg})
     # No "Error: " prefix: the SDK already reports a ToolError as "Error executing tool <name>: ...".
@@ -113,22 +117,67 @@ def _validate_one_of(value, name, allowed):
     if value is not None and value not in allowed:
         raise ValueError(f"{name}: must be one of {', '.join(allowed)}")
 
+# structured_output=False on every tool: with `-> str` the SDK would otherwise advertise an
+# outputSchema and repeat the whole payload as one escaped string in structuredContent, which
+# the Node servers never send.
+
+# Descriptions are shared word for word with the Node server; tests/node/platform/toolParity.test.ts compares them.
+IMAGE_PATH_DESC = "Local file path (image files only; uploaded automatically) or public URL of the image."
+TICKET_DESC = "ImageTicket GUID returned by upload_image, white_glove_service or stack_image."
+OWN_ID_DESC = "Your own ID for the image (the customerImageId given at upload)."
+CALLBACK_DESC = "Webhook URL called when the image is processed."
+CUSTOMER_IMAGE_ID_DESC = "Your own ID for this image; Pixelz returns it in webhooks."
+PRODUCT_ID_DESC = "Groups images of the same product into one package, so Pixelz keeps their quality consistent."
+FOLDER_DESC = "Folder name passed to Pixelz, for workflows triggered by folder."
+DEADLINE_DESC = "Deadline in UTC as yyyy-MM-dd HH:mm:ss; at least the account's minimum deadline (default 24 hours) in the future."
+MARKUP_DESC = "Public URL of a copy of the image annotated to show the editor what is needed."
+COLOR_REFERENCE_DESC = "Public URL of a reference image or swatch for colour matching."
+TEMPLATE_ID_DESC = "Numeric specification ID. Use list_templates to find the right one."
+PAGE_DESC = "Page number, starting at 1 (default 1)."
+STATUS_FILTER_DESC = "Numeric status code (see get_image_status), or an alias: new, in production, production finished, delivered."
+DATE_DESC = "Date as YYYY-MM-DD."
+
+def _desc(text):
+    return Field(description=text)
+
+def _extra_image(n):
+    return Field(description=f"Public URL of the {n} source image, for combining images.")
+
+ImagePath = Annotated[str, _desc(IMAGE_PATH_DESC)]
+Ticket = Annotated[str, _desc(TICKET_DESC)]
+OwnId = Annotated[str, _desc(OWN_ID_DESC)]
+Callback = Annotated[str, _desc(CALLBACK_DESC)]
+CustomerImageId = Annotated[str, _desc(CUSTOMER_IMAGE_ID_DESC)]
+ProductId = Annotated[str, _desc(PRODUCT_ID_DESC)]
+Folder = Annotated[str, _desc(FOLDER_DESC)]
+Deadline = Annotated[str, _desc(DEADLINE_DESC)]
+Markup = Annotated[str, _desc(MARKUP_DESC)]
+ColorReference = Annotated[str, _desc(COLOR_REFERENCE_DESC)]
+TemplateId = Annotated[str, _desc(TEMPLATE_ID_DESC)]
+Page = Annotated[int, _desc(PAGE_DESC)]
+DateStr = Annotated[str, _desc(DATE_DESC)]
+StatusFilter = Annotated[str, _desc(f"Only images with this status. {STATUS_FILTER_DESC}")]
+ImageURL2 = Annotated[str, _extra_image("2nd")]
+ImageURL3 = Annotated[str, _extra_image("3rd")]
+ImageURL4 = Annotated[str, _extra_image("4th")]
+ImageURL5 = Annotated[str, _extra_image("5th")]
+
 SORT_BY_VALUES = ("id", "date", "status")
 IS_DESCENDING_VALUES = ("true", "false")
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
 def list_templates() -> str:
-    """List all retouching specification templates in the Pixelz account. Call this first to discover the templateId required for upload_image."""
+    """List all retouching specification templates available in the Pixelz account. Call this first to discover the templateId required for upload_image."""
     try:
         log('info', 'Tool called: list_templates')
         data = _checked(_session.get(f"{BASE_URL}/Templates", params=get_auth(), timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('list_templates', data))
     except Exception as e:
         raise ToolError(_format_error('list_templates', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def get_template_detail(templateId: Annotated[str, Field(description="Numeric template ID from list_templates")]) -> str:
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def get_template_detail(templateId: Annotated[str, _desc("Numeric template ID from list_templates.")]) -> str:
     """Get the full technical configuration of a specific Pixelz template, including output format, background type, margins, alignment, and price per image."""
     try:
         _validate_required_str(templateId, 'templateId')
@@ -136,19 +185,24 @@ def get_template_detail(templateId: Annotated[str, Field(description="Numeric te
         log('info', 'Tool called: get_template_detail', {'templateId': templateId})
         data = _checked(_session.get(f"{BASE_URL}/Template/{templateId}", params=get_auth(), timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('get_template_detail', data))
     except Exception as e:
         raise ToolError(_format_error('get_template_detail', e)) from e
 
-@mcp.tool(annotations=CREATES_ORDER)
-def upload_image(imagePath: Annotated[str, Field(description="Local file path or public URL of the primary image")], templateId: Annotated[str, Field(description="Numeric specification ID. Use list_templates to find the right one.")], customerImageId: str = None, productId: str = None,
-                 imageCallbackURL: Annotated[str, Field(description="Webhook URL for completion notification")] = None, comment: Annotated[str, Field(description="Instructions for the retouching expert")] = None, markupImageUrl: str = None,
-                 customerFolder: str = None, imageDeadlineDateTimeUTC: Annotated[str, Field(description="yyyy-MM-dd HH:mm:ss, must be at least 24h in future")] = None,
-                 imageURL2: str = None, imageURL3: str = None, imageURL4: str = None, imageURL5: str = None,
-                 colorReferenceFileURL: str = None, swatchImageURL: str = None, swatchColorCode: Annotated[str, Field(description="Hex color like #FFFFFF")] = None,
-                 markerX: int = None, markerY: int = None, outputFileName: str = None,
-                 customerImageColorID: str = None, colorwayIds: Annotated[list[int], Field(description="Array of color library IDs from add_color_library")] = None) -> str:
-    """Submit an image for professional manual retouching on the Pixelz Platform. Creates a billable retouching order. Accepts a local file path (images only) or public URL — local files are uploaded to S3 automatically. Returns an ImageTicket GUID; use get_image_status to track progress."""
+@mcp.tool(annotations=CREATES_ORDER, structured_output=False)
+def upload_image(imagePath: ImagePath, templateId: TemplateId, customerImageId: CustomerImageId = None, productId: ProductId = None,
+                 imageCallbackURL: Callback = None, comment: Annotated[str, _desc("Instructions for the retouching expert.")] = None, markupImageUrl: Markup = None,
+                 customerFolder: Folder = None, imageDeadlineDateTimeUTC: Deadline = None,
+                 imageURL2: ImageURL2 = None, imageURL3: ImageURL3 = None, imageURL4: ImageURL4 = None, imageURL5: ImageURL5 = None,
+                 colorReferenceFileURL: ColorReference = None,
+                 swatchImageURL: Annotated[str, _desc("Colour change: public URL of a swatch image showing the target colour.")] = None,
+                 swatchColorCode: Annotated[str, _desc("Colour change: target colour as a hex code like #FFFFFF.")] = None,
+                 markerX: Annotated[int, _desc("Colour change: horizontal pixel position on the image where the change applies.")] = None,
+                 markerY: Annotated[int, _desc("Colour change: vertical pixel position on the image where the change applies.")] = None,
+                 outputFileName: Annotated[str, _desc("Colour change: file name of the output image.")] = None,
+                 customerImageColorID: Annotated[str, _desc("Colour change: your own ID for this colour version; Pixelz returns it in webhooks.")] = None,
+                 colorwayIds: Annotated[list[int], _desc("Colour library IDs returned by add_color_library.")] = None) -> str:
+    """Submit an image for professional manual retouching on the Pixelz Platform. Creates a billable retouching order. Accepts a local image file (uploaded automatically) or a public URL. Returns an ImageTicket GUID; use get_image_status to track progress."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         _validate_required_str(templateId, 'templateId')
@@ -171,17 +225,17 @@ def upload_image(imagePath: Annotated[str, Field(description="Local file path or
         }.items() if v is not None}
         data = _checked(_session.post(f"{BASE_URL}/Image", json=payload, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('upload_image', data))
     except Exception as e:
         raise ToolError(_format_error('upload_image', e)) from e
 
-@mcp.tool(annotations=CREATES_ORDER)
-def white_glove_service(imagePath: Annotated[str, Field(description="Local file path or public URL")], comment: Annotated[str, Field(description="Instructions or context for the specialist")] = None, markupImageUrl: str = None,
-                        imageURL2: str = None, imageURL3: str = None, imageURL4: str = None, imageURL5: str = None,
-                        colorReferenceFileURL: str = None,
-                        customerImageId: str = None, productId: str = None,
-                        customerFolder: str = None, imageCallbackURL: str = None) -> str:
-    """Submit an image for retouching when you don't know which template to use. A Pixelz specialist manually reviews and selects the best settings. Creates a billable retouching order. Accepts local file path or public URL."""
+@mcp.tool(annotations=CREATES_ORDER, structured_output=False)
+def white_glove_service(imagePath: ImagePath, comment: Annotated[str, _desc("Instructions or context for the specialist.")] = None, markupImageUrl: Markup = None,
+                        imageURL2: ImageURL2 = None, imageURL3: ImageURL3 = None, imageURL4: ImageURL4 = None, imageURL5: ImageURL5 = None,
+                        colorReferenceFileURL: ColorReference = None,
+                        customerImageId: CustomerImageId = None, productId: ProductId = None,
+                        customerFolder: Folder = None, imageCallbackURL: Callback = None) -> str:
+    """Submit an image for retouching when you don't know which template to use. A Pixelz specialist manually reviews and selects the best settings. Creates a billable retouching order. Accepts a local image file (uploaded automatically) or a public URL."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         log('info', 'Tool called: white_glove_service')
@@ -195,15 +249,15 @@ def white_glove_service(imagePath: Annotated[str, Field(description="Local file 
         }.items() if v is not None}
         data = _checked(_session.post(f"{BASE_URL}/WhiteGloveService", json=payload, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('white_glove_service', data))
     except Exception as e:
         raise ToolError(_format_error('white_glove_service', e)) from e
 
-@mcp.tool(annotations=CREATES_ORDER)
-def stack_image(imagePath: Annotated[str, Field(description="Local file path or public URL")], templateId: str = None, customerImageId: str = None,
-                productId: Annotated[str, Field(description="Must be identical across all parts of the same stack")] = None, customerFolder: str = None, imageCallbackURL: str = None,
-                imageDeadlineDateTimeUTC: str = None) -> str:
-    """Submit one part of a multi-image stack (e.g. different angles of the same product). All parts must share the same productId and be submitted within 5 minutes of each other. Creates a billable retouching order. Accepts local file path or public URL."""
+@mcp.tool(annotations=CREATES_ORDER, structured_output=False)
+def stack_image(imagePath: ImagePath, templateId: TemplateId = None, customerImageId: CustomerImageId = None,
+                productId: Annotated[str, _desc("Must be identical across all parts of the same stack.")] = None, customerFolder: Folder = None, imageCallbackURL: Callback = None,
+                imageDeadlineDateTimeUTC: Deadline = None) -> str:
+    """Submit one part of a multi-image stack (e.g. different angles of the same product). All parts must share the same productId and be submitted within 5 minutes of each other. Creates a billable retouching order."""
     try:
         _validate_required_str(imagePath, 'imagePath')
         log('info', 'Tool called: stack_image', {'templateId': templateId} if templateId else None)
@@ -216,13 +270,13 @@ def stack_image(imagePath: Annotated[str, Field(description="Local file path or 
         }.items() if v is not None}
         data = _checked(_session.post(f"{BASE_URL}/StackImage", json=payload, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('stack_image', data))
     except Exception as e:
         raise ToolError(_format_error('stack_image', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def get_image_status(imageTicket: Annotated[str, Field(description="GUID returned by upload_image or white_glove_service")], customerImageId: str = None) -> str:
-    """Get the processing status of an uploaded image. Codes: 10 new, 12 download failed, 20 awaiting payment (deprecated), 30 ready for production, 40 returned for production, 60 in production, 62 assigned to editor, 64 downloaded by editor, 66 quality assurance, 70 finished (ready for download), 72/74/76 delivery attempt 1/2/3 failed, 78 delivery failed, 80 delivered, 90 rejected by Pixelz, 95 awaiting your reply, 100 closed, 0 deleted by user, 999 deleted by cleanup. 12, 90 and 95 need user action: tell the user, do not retry. A non-empty FinalImagesURL means a result is downloadable."""
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def get_image_status(imageTicket: Ticket, customerImageId: OwnId = None) -> str:
+    """Get the processing status of an image. The result carries StatusId, StatusName and FinalImagesURL, and its next_step says what to do. Status codes (also used by the list_images and count_images filters): 10 new, 12 download failed, 20 awaiting payment (deprecated), 30 ready for production, 40 returned for production, 60 in production, 62 assigned to editor, 64 downloaded by editor, 66 quality assurance, 70 finished (ready for download), 72/74/76 delivery attempt 1/2/3 failed, 78 delivery failed, 80 delivered, 90 rejected by Pixelz, 95 awaiting your reply, 100 closed, 0 deleted by user, 999 deleted by cleanup."""
     try:
         _validate_required_str(imageTicket, 'imageTicket')
         validate_id(imageTicket, 'imageTicket')
@@ -230,18 +284,20 @@ def get_image_status(imageTicket: Annotated[str, Field(description="GUID returne
         params = {**get_auth(), 'customerImageId': customerImageId}
         data = _checked(_session.get(f"{BASE_URL}/Image/{imageTicket}", params={k: v for k, v in params.items() if v is not None}, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('get_image_status', data))
     except Exception as e:
         raise ToolError(_format_error('get_image_status', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def list_images(imageStatus: Annotated[str, Field(description="Filter by numeric status code, or alias: new, in production, production finished, delivered")] = None, excludeImageStatus: Annotated[str, Field(description="Exclude by status code or name")] = None, productId: str = None,
-                fromDate: Annotated[str, Field(description="YYYY-MM-DD")] = None, toDate: Annotated[str, Field(description="YYYY-MM-DD")] = None, page: int = None,
-                imagesPerPage: Annotated[int, Field(description="Max 100", json_schema_extra={"maximum": 100})] = None,
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def list_images(imageStatus: StatusFilter = None,
+                excludeImageStatus: Annotated[str, _desc(f"Leave out images with this status. {STATUS_FILTER_DESC}")] = None,
+                productId: Annotated[str, _desc("Only images with this productId.")] = None,
+                fromDate: DateStr = None, toDate: DateStr = None, page: Page = None,
+                imagesPerPage: Annotated[int, Field(description="Images per page (default 10, max 100).", json_schema_extra={"maximum": 100})] = None,
                 # json_schema_extra advertises the enum without pydantic rejecting first, so the check below keeps the [VALIDATION_ERROR] contract.
-                sortBy: Annotated[str, Field(json_schema_extra={"enum": list(SORT_BY_VALUES)})] = None,
-                isDescending: Annotated[str, Field(json_schema_extra={"enum": list(IS_DESCENDING_VALUES)})] = None) -> str:
-    """Search and list images in the account with optional filters. Returns ticket IDs, statuses, and dates. Status accepts any numeric code (see get_image_status); only new/in production/production finished/delivered are aliases for 10/60/70/80."""
+                sortBy: Annotated[str, Field(description="Field to sort by.", json_schema_extra={"enum": list(SORT_BY_VALUES)})] = None,
+                isDescending: Annotated[str, Field(description='"true" sorts in descending order.', json_schema_extra={"enum": list(IS_DESCENDING_VALUES)})] = None) -> str:
+    """Search and list images in the account with optional filters. Returns ticket IDs, statuses, and dates, one page at a time."""
     try:
         if imagesPerPage is not None and imagesPerPage > 100:
             raise ValueError("imagesPerPage: must be <= 100")
@@ -257,37 +313,37 @@ def list_images(imageStatus: Annotated[str, Field(description="Filter by numeric
         }.items() if v is not None}
         data = _checked(_session.get(f"{BASE_URL}/Images", params=params, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('list_images', data, {'page': page, 'imagesPerPage': imagesPerPage}))
     except Exception as e:
         raise ToolError(_format_error('list_images', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def count_images(imageStatus: Annotated[str, Field(description="Filter by numeric status code, or alias: new, in production, production finished, delivered")] = None, fromDate: Annotated[str, Field(description="YYYY-MM-DD")] = None, toDate: Annotated[str, Field(description="YYYY-MM-DD")] = None) -> str:
-    """Get a count of images matching the given filters. Faster than list_images when you only need a total number. Status accepts any numeric code (see get_image_status); only new/in production/production finished/delivered are aliases for 10/60/70/80."""
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def count_images(imageStatus: StatusFilter = None, fromDate: DateStr = None, toDate: DateStr = None) -> str:
+    """Get a count of images matching the given filters. Faster than list_images when you only need a total number."""
     try:
         log('info', 'Tool called: count_images')
         imageStatus = _resolve_status(imageStatus)
         params = {k: v for k, v in {**get_auth(), 'imageStatus': imageStatus, 'fromDate': fromDate, 'toDate': toDate}.items() if v is not None}
         data = _checked(_session.get(f"{BASE_URL}/Images/Count", params=params, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('count_images', data))
     except Exception as e:
         raise ToolError(_format_error('count_images', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def list_product_ids(page: int = None, perPage: int = None) -> str:
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def list_product_ids(page: Page = None, perPage: Annotated[int, _desc("Product IDs per page (default 10, max 100).")] = None) -> str:
     """List product IDs with completion statistics (TodoCount vs DoneCount). Useful for tracking whether an entire product batch has been fully retouched."""
     try:
         log('info', 'Tool called: list_product_ids')
         params = {k: v for k, v in {**get_auth(), 'page': page, 'productIdsPerPage': perPage}.items() if v is not None}
         data = _checked(_session.get(f"{BASE_URL}/ProductIds", params=params, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('list_product_ids', data))
     except Exception as e:
         raise ToolError(_format_error('list_product_ids', e)) from e
 
-@mcp.tool(annotations=DESTRUCTIVE)
-def delete_image(imageTicket: str, customerImageId: str = None) -> str:
+@mcp.tool(annotations=DESTRUCTIVE, structured_output=False)
+def delete_image(imageTicket: Annotated[str, _desc(f'{TICKET_DESC} To identify the image by customerImageId instead, pass "nonticket".')], customerImageId: OwnId = None) -> str:
     """Cancel and delete an image processing request. Only possible before the image enters production (status < 60). Confirm the ticket with the user before calling."""
     try:
         _validate_required_str(imageTicket, 'imageTicket')
@@ -297,13 +353,14 @@ def delete_image(imageTicket: str, customerImageId: str = None) -> str:
         payload = {**get_auth(), **({'customerImageId': customerImageId} if customerImageId else {})}
         data = _checked(_session.delete(f"{BASE_URL}/Image/{imageTicket}", json=payload, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('delete_image', data))
     except Exception as e:
         raise ToolError(_format_error('delete_image', e)) from e
 
-@mcp.tool(annotations=CREATES_ORDER)
-def reject_image(imageTicket: str, comment: Annotated[str, Field(description="Clear description of what needs fixing \u2014 sent directly to the retouching expert")], markupImageUrl: Annotated[str, Field(description="URL to an annotated image showing exactly what needs correcting")] = None, customerImageId: str = None) -> str:
-    """Request a correction (redo) for a delivered image. Only valid when status is 80 (Delivered). The image re-enters the production queue at no extra charge. comment is sent directly to the retouching expert."""
+@mcp.tool(annotations=CREATES_ORDER, structured_output=False)
+def reject_image(imageTicket: Ticket, comment: Annotated[str, _desc("Clear description of what needs fixing; sent directly to the retouching expert.")],
+                 markupImageUrl: Annotated[str, _desc("Public URL of an annotated image showing exactly what needs correcting.")] = None, customerImageId: OwnId = None) -> str:
+    """Request a correction (redo) for a delivered image. Only valid when status is 80 (Delivered). The image re-enters the production queue at no extra charge."""
     try:
         _validate_required_str(imageTicket, 'imageTicket')
         _validate_required_str(comment, 'comment')
@@ -313,36 +370,38 @@ def reject_image(imageTicket: str, comment: Annotated[str, Field(description="Cl
         payload = {k: v for k, v in {**get_auth(), 'imageTicket': imageTicket, 'comment': comment, 'markupImageUrl': markupImageUrl, 'customerImageId': customerImageId}.items() if v is not None}
         data = _checked(_session.put(f"{BASE_URL}/Image/Reject/{imageTicket}", json=payload, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('reject_image', data))
     except Exception as e:
         raise ToolError(_format_error('reject_image', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
 def get_contact() -> str:
-    """Retrieve account profile including company details and current credit balance (ContactAccountBalance and Currency)."""
+    """Retrieve account profile information including company details and current credit balance (ContactAccountBalance and Currency)."""
     try:
         log('info', 'Tool called: get_contact')
         data = _checked(_session.get(f"{BASE_URL}/Contact", params=get_auth(), timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('get_contact', data))
     except Exception as e:
         raise ToolError(_format_error('get_contact', e)) from e
 
-@mcp.tool(annotations=READ_ONLY)
-def get_invoices(fromDate: Annotated[str, Field(description="YYYY-MM-DD")] = None, toDate: Annotated[str, Field(description="YYYY-MM-DD")] = None, page: int = None, returnUrl: Annotated[str, Field(description="Redirect URL after payment completion")] = None) -> str:
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def get_invoices(fromDate: DateStr = None, toDate: DateStr = None,
+                 page: Annotated[int, _desc("Page number, starting at 1 (default 1); 50 invoices per page.")] = None,
+                 returnUrl: Annotated[str, _desc("Redirect URL after payment completion.")] = None) -> str:
     """Retrieve billing statements. Returns invoice amounts, dates, and payment URLs."""
     try:
         log('info', 'Tool called: get_invoices')
         params = {k: v for k, v in {**get_auth(), 'fromDate': fromDate, 'toDate': toDate, 'page': page, 'returnUrl': returnUrl}.items() if v is not None}
         data = _checked(_session.get(f"{BASE_URL}/Invoices", params=params, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('get_invoices', data))
     except Exception as e:
         raise ToolError(_format_error('get_invoices', e)) from e
 
-@mcp.tool(annotations=CREATES_ORDER)
-def add_color_library(imagesPath: Annotated[list[str], Field(description="Array of local file paths or public URLs of color swatch images")]) -> str:
-    """Register color reference images (swatches) for use with color matching. Returns colorwayIds that can be passed to upload_image. Accepts local file paths or public URLs — local files are uploaded to S3 automatically."""
+@mcp.tool(annotations=CREATES_ORDER, structured_output=False)
+def add_color_library(imagesPath: Annotated[list[str], _desc("Local file paths or public URLs of colour swatch images.")]) -> str:
+    """Register colour reference images (swatches) for use with colour matching. Returns colorwayIds that can be passed to upload_image. Accepts local image files (uploaded automatically) or public URLs."""
     try:
         log('info', 'Tool called: add_color_library', {'count': len(imagesPath)})
         if not imagesPath:
@@ -351,7 +410,7 @@ def add_color_library(imagesPath: Annotated[list[str], Field(description="Array 
         payload = {**get_auth(), 'imagesUrl': resolved_urls}
         data = _checked(_session.post(f"{BASE_URL}/AddColorLibrary", json=payload, timeout=REQUEST_TIMEOUT))
         check_api_error(data)
-        return json.dumps(data, indent=2)
+        return tool_result_text(data, platform_next_step('add_color_library', data))
     except Exception as e:
         raise ToolError(_format_error('add_color_library', e)) from e
 

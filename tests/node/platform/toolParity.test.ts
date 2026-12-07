@@ -4,9 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
- * The Node and Python MCP servers must advertise the same tools. Descriptions are not compared
- * (the wording legitimately differs), but names, property names, required lists, enums and
- * annotations are: this fails on any drift between the two tracks.
+ * The Node and Python MCP servers must advertise the same tools: names, property names, required
+ * lists, enums, annotations and every tool and parameter description, word for word. Neither may
+ * advertise an outputSchema: the Node servers return text only, and Python must not add a
+ * structuredContent copy of the payload. This fails on any drift between the two tracks.
  */
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DUMP_TOOLS = path.resolve(__dirname, '../../python/dump_tools.py');
@@ -15,7 +16,10 @@ vi.stubEnv('PIXELZ_DOTENV_PATH', '/dev/null');
 const platform = await import('../../../mcp-servers/platform/node/src/index.ts');
 const automation = await import('../../../mcp-servers/automation/node/src/index.ts');
 
-type Summary = { name: string; properties: string[]; required: string[]; enums: Record<string, string[]>; annotations: Record<string, boolean> };
+type Summary = {
+    name: string; properties: string[]; required: string[]; enums: Record<string, string[]>; annotations: Record<string, boolean>;
+    description: string; propertyDescriptions: Record<string, string | null>; outputSchema: null;
+};
 
 function summarizeNode(tools: readonly any[]): Summary[] {
     return tools.map(t => {
@@ -26,6 +30,9 @@ function summarizeNode(tools: readonly any[]): Summary[] {
             required: [...(t.inputSchema.required ?? [])].sort(),
             enums: Object.fromEntries(Object.entries(props).filter(([, v]) => v.enum).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, [...v.enum]])),
             annotations: { ...t.annotations },
+            description: t.description,
+            propertyDescriptions: Object.fromEntries(Object.entries(props).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, v.description ?? null])),
+            outputSchema: null,
         };
     }).sort((a, b) => (a.name < b.name ? -1 : 1));
 }
@@ -40,13 +47,20 @@ beforeAll(async () => {
 }, 120_000);
 
 describe('Node and Python MCP servers advertise the same tools', () => {
-    it('platform: names, properties, required, enums and annotations match', () => {
+    it('platform: names, properties, required, enums, annotations and descriptions match', () => {
         expect(python.platform).toEqual(summarizeNode(platform.TOOLS));
     }, 60_000);
 
-    it('automation: names, properties, required, enums and annotations match', () => {
+    it('automation: names, properties, required, enums, annotations and descriptions match', () => {
         expect(python.automation).toEqual(summarizeNode(automation.TOOLS));
     }, 60_000);
+
+    it('every tool and every top-level parameter has a description', () => {
+        for (const t of [...platform.TOOLS, ...automation.TOOLS] as any[]) {
+            expect(t.description, t.name).toBeTruthy();
+            for (const [k, v] of Object.entries<any>(t.inputSchema.properties ?? {})) expect(v.description, `${t.name}.${k}`).toBeTruthy();
+        }
+    });
 
     it('every tool carries openWorldHint, and only the read-only ones say readOnlyHint', () => {
         for (const t of [...platform.TOOLS, ...automation.TOOLS] as any[]) {

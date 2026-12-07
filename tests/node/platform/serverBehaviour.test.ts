@@ -128,9 +128,11 @@ describe('platform server', () => {
         const mod = await loadPlatform();
         const upload = text(await mod.callTool('upload_image', { imagePath: file('slow.jpg'), templateId: '1' }));
         // 90 s base + 1 s for a 1-byte file at 32 KB/s
-        expect(upload).toBe('Error: [TIMEOUT] Request timed out after 91 seconds');
+        expect(upload.split('\n')[0]).toBe('Error: [TIMEOUT] Request timed out after 91 seconds');
+        // A timed-out submission may still have been created, so the agent is told not to resubmit blindly.
+        expect(upload).toContain('Next step: The request may still have completed on the server.');
         stubFetch(timeoutError());
-        expect(text(await mod.callTool('get_contact', {}))).toBe('Error: [TIMEOUT] Request timed out after 90 seconds');
+        expect(text(await mod.callTool('get_contact', {})).split('\n')[0]).toBe('Error: [TIMEOUT] Request timed out after 90 seconds');
     });
 
     it('logs identifiers only, never comments, URLs or local paths', async () => {
@@ -163,8 +165,10 @@ describe('platform server', () => {
         const mod = await loadPlatform();
         const desc = Object.fromEntries((mod.TOOLS as readonly any[]).map(t => [t.name, t.description as string]));
         for (const fragment of ['12 download failed', '90 rejected by Pixelz', '95 awaiting your reply', 'FinalImagesURL']) expect(desc.get_image_status).toContain(fragment);
-        expect(desc.list_images).toContain('any numeric code');
-        expect(desc.count_images).toContain('any numeric code');
+        // The codes are listed once, in get_image_status; the status filters point there.
+        const byName = Object.fromEntries((mod.TOOLS as readonly any[]).map(t => [t.name, t]));
+        expect(byName.list_images.inputSchema.properties.imageStatus.description).toContain('see get_image_status');
+        expect(byName.count_images.inputSchema.properties.imageStatus.description).toContain('see get_image_status');
         for (const name of ['upload_image', 'white_glove_service', 'stack_image']) expect(desc[name], name).toContain('billable');
     });
 });
@@ -190,7 +194,10 @@ describe('automation server', () => {
     it('missing credentials still come back as [AUTH_ERROR] for a valid call', async () => {
         vi.stubEnv('PIXELZ_AUTOMATION_CLIENT_ID', '');
         const mod = await loadAutomation();
-        expect(text(await mod.callTool('get_webhook_public_key', {}))).toContain('[AUTH_ERROR]');
+        const res = text(await mod.callTool('get_webhook_public_key', {}));
+        expect(res).toContain('[AUTH_ERROR]');
+        // The redactor's client_id/client_secret pass must not mangle the variable names in the hint.
+        expect(res).toContain('check PIXELZ_AUTOMATION_CLIENT_ID and PIXELZ_AUTOMATION_CLIENT_SECRET in the Pixelz .env file');
     });
 
     it('model_crop needs at least one crop location', async () => {
@@ -262,7 +269,12 @@ describe('automation server', () => {
     it('the timeout message reports the real figure', async () => {
         stubFetch(json(200, { access_token: 't', expires_in: 3600 }), json(200, { url: 'https://s3.test/put' }), timeoutError());
         const mod = await loadAutomation();
-        expect(text(await mod.callTool('create_trimap', { imagePath: file('slow.png') }))).toBe('Error: [TIMEOUT] Request timed out after 91 seconds');
+        const res = text(await mod.callTool('create_trimap', { imagePath: file('slow.png') }));
+        expect(res.split('\n')[0]).toBe('Error: [TIMEOUT] Request timed out after 91 seconds');
+        expect(res).not.toContain('Retry without sync');
+        stubFetch(timeoutError()); // the token is cached from the call above
+        const syncRes = text(await mod.callTool('create_trimap', { imagePath: 'https://example.com/a.png', sync: true }));
+        expect(syncRes).toContain('Next step: Synchronous processing timed out. Retry without sync');
     });
 
     it('logs only the job id, and reports the repo-root version', async () => {
@@ -290,5 +302,44 @@ describe('automation server', () => {
             expect(byName[name].description, name).toContain(`Billed: ${cost} tokens`);
         }
         expect(byName.model_crop.description).toContain('At least one of topCropLocation');
+    });
+});
+
+describe('agent-facing results', () => {
+    it('automation: a created job is compact JSON with a next_step, and so is its status', async () => {
+        stubFetch(json(200, { access_token: 't', expires_in: 3600 }), json(201, { job_id: 'j' }),
+            json(200, { job_type: 'RemoveBackground', status: { status_code: 3, status_name: 'Processing' }, result: null }));
+        const mod = await loadAutomation();
+        const created = text(await mod.callTool('remove_background', { imagePath: IMG }));
+        expect(created).not.toContain('\n');
+        expect(JSON.parse(created)).toEqual({ job_id: 'j', next_step: expect.stringMatching(/^Job queued/) });
+        const status = JSON.parse(text(await mod.callTool('get_job_status', { jobId: 'j' })));
+        expect(status.next_step).toMatch(/^Still processing/);
+    });
+
+    it('platform: the no-error envelope is dropped and status 95 tells the agent to involve the user', async () => {
+        stubFetch(json(200, { ErrorCode: 'NoError', Message: '', ImageStatus: { ImageTicket: 'abc', StatusId: 95, StatusName: 'Awaiting reply', FinalImagesURL: [] } }));
+        const mod = await loadPlatform();
+        const out = JSON.parse(text(await mod.callTool('get_image_status', { imageTicket: 'abc' })));
+        expect(out.ErrorCode).toBeUndefined();
+        expect(out.ImageStatus.StatusId).toBe(95);
+        expect(out.next_step).toContain('waiting for a reply from the user');
+    });
+
+    it('platform: rejected credentials come back as [AUTH_ERROR] with .env advice and no key', async () => {
+        stubFetch(json(200, { ErrorCode: 'InvalidCustomerInformation', Message: 'Invalid key key123' }));
+        const mod = await loadPlatform();
+        const res: any = await mod.callTool('get_contact', {});
+        expect(res.isError).toBe(true);
+        expect(text(res)).toMatch(/^Error: \[AUTH_ERROR\] Platform API rejected the credentials/);
+        expect(text(res)).toContain('Next step: The credentials are missing or were rejected.');
+        // Redaction runs after the hint is added, so an echoed key never reaches the agent.
+        expect(text(res)).not.toContain('key123');
+    });
+
+    it('a 404 tells the agent not to guess IDs', async () => {
+        stubFetch(json(404, { error: 'not found' }));
+        const mod = await loadPlatform();
+        expect(text(await mod.callTool('get_image_status', { imageTicket: 'abc' }))).toContain('do not guess IDs');
     });
 });

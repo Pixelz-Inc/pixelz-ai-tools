@@ -48,6 +48,11 @@ export function resolveStatus(value: any): any;
 export function checkApiError(data: any): void;
 export function parsePlatformPresign(presignData: any): { UploadUrl: string; DownloadUrl: string };
 export function readPackageVersion(packageJsonPath: string): string;
+export function automationNextStep(data: any): string | undefined;
+export function platformNextStep(tool: string, data: any, args?: any): string | undefined;
+export function toolResultText(data: any, nextStep?: string): string;
+export function recoveryHint(message: string, opts: { sync?: boolean; credentialVars: string }): string;
+export function withRecoveryHint(message: string, opts: { sync?: boolean; credentialVars: string }): string;
 export const HEX_COLOR: RegExp;
 // A literal tuple so z.enum() accepts it.
 export const CROP_LOCATIONS: readonly ['eye_higher', 'below_eye', 'btw_eye_and_nose', 'below_nose',

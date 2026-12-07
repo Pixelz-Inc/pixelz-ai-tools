@@ -1,7 +1,8 @@
 """Print each Python MCP server's advertised tool list as JSON, for the Node parity test.
 
 The Node test (tests/node/toolParity.test.ts) spawns this and compares the result with the
-Node servers' TOOLS, so any drift in names, properties, required, enums or annotations fails CI.
+Node servers' TOOLS, so any drift in names, properties, required, enums, annotations, descriptions or
+result shape (no outputSchema) fails CI.
 """
 import asyncio
 import json
@@ -26,6 +27,9 @@ def summarize(mod):
             'required': sorted(t.input_schema.get('required', [])),
             'enums': {k: v['enum'] for k, v in sorted(props.items()) if 'enum' in v},
             'annotations': annotations,
+            'description': t.description,
+            'propertyDescriptions': {k: v.get('description') for k, v in sorted(props.items())},
+            'outputSchema': t.output_schema,
         })
     return sorted(tools, key=lambda t: t['name'])
 

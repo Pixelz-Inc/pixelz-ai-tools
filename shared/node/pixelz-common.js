@@ -267,9 +267,144 @@ function checkApiError(data) {
     if (data && typeof data === 'object' && !Array.isArray(data)) {
         const code = data.ErrorCode;
         if (code !== undefined && code !== 'NoError' && code !== 0) {
+            // Bad credentials arrive as a 200 with this code; tag them as the auth failure they are.
+            if (code === 'InvalidCustomerInformation') {
+                throw new Error(`[AUTH_ERROR] Platform API rejected the credentials: ${data.Message || ''}`);
+            }
             throw new Error(`[API_ERROR] ${code}: ${data.Message || ''}`);
         }
     }
+}
+
+// --- Agent-facing tool results ---
+// Guidance that depends on the outcome travels in the result (next_step) rather than in every
+// tool description, and results are compact JSON: indentation is pure token cost to an agent.
+// The Python twin in pixelz_common.py must produce the same text (tests/node/platform/toolResults.test.ts compares them; an API
+// float like 100.0 is the one known difference: Python keeps the .0).
+
+const NO_LOOP = 'never call it in a loop';
+const JOB_QUEUED = `Job queued. Most jobs finish in 30-60 seconds: check it once with get_job_status, after other work or when the user asks; ${NO_LOOP}.`;
+const JOB_PENDING = `Still processing. Tell the user, and check again with get_job_status after other work or when the user asks; ${NO_LOOP}.`;
+const JOB_DONE = 'Done: result.result_image_url is the output. It is a temporary URL, so download it if the user wants to keep it.';
+const JOB_DONE_TRIMAP = `${JOB_DONE} To use the trimap, pass that URL as trimapUrl to remove_background or create_mask.`;
+const JOB_FAILED = 'The job failed. Tell the user and ask before resubmitting: a resubmission is a new billable job.';
+const ORDER_CREATED = `Order created. Manual retouching takes hours, not seconds: track it with get_image_status(imageTicket) when the user asks; ${NO_LOOP}.`;
+const IMAGE_IN_PROGRESS = `In production. Check again with get_image_status when the user asks; ${NO_LOOP}.`;
+const IMAGE_FINISHED = 'Finished: FinalImagesURL lists the retouched file(s).';
+/** @type {Record<number, string>} */
+const IMAGE_NEEDS_USER = {
+    12: 'Pixelz could not download the source image. Tell the user (the image URL must be publicly reachable) and ask before resubmitting.',
+    90: 'Rejected by Pixelz. Tell the user and ask how to proceed; do not resubmit on your own.',
+    95: 'Pixelz is waiting for a reply from the user before work can continue. Tell the user.',
+};
+const IMAGE_IN_PROGRESS_CODES = new Set([10, 20, 30, 40, 60, 62, 64, 66]);
+const IMAGE_DELIVERY_FAILED_CODES = new Set([72, 74, 76, 78]);
+const IMAGE_DELIVERY_FAILED = 'Delivery of the finished image failed. Tell the user.';
+// The Platform API's documented page size when imagesPerPage is not given.
+const DEFAULT_PAGE_SIZE = 10;
+
+/** @param {any} v */
+const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** @param {any} data */
+function automationNextStep(data) {
+    if (!isPlainObject(data)) return undefined;
+    const name = isPlainObject(data.status) ? data.status.status_name : undefined;
+    if (name === 'Created' || name === 'ReadyForProcess' || name === 'Processing') return JOB_PENDING;
+    if (name === 'Completed' || name === 'Delivered') return data.job_type === 'CreateTrimap' ? JOB_DONE_TRIMAP : JOB_DONE;
+    if (name === 'Failed') return JOB_FAILED;
+    if (name === undefined && data.job_id != null) return JOB_QUEUED;
+    return undefined;
+}
+
+/**
+ * @param {string} tool
+ * @param {any} data
+ * @param {any} [args]
+ */
+function platformNextStep(tool, data, args) {
+    if (!isPlainObject(data)) return undefined;
+    switch (tool) {
+        case 'upload_image': case 'white_glove_service': case 'stack_image':
+            return data.ImageTicket ? ORDER_CREATED : undefined;
+        case 'get_image_status': {
+            const s = isPlainObject(data.ImageStatus) ? data.ImageStatus : undefined;
+            if (!s) return undefined;
+            const code = Number(s.StatusId);
+            if (Object.hasOwn(IMAGE_NEEDS_USER, code)) return IMAGE_NEEDS_USER[code];
+            if (IMAGE_DELIVERY_FAILED_CODES.has(code)) return IMAGE_DELIVERY_FAILED;
+            if (code === 70 || code === 80 || (Array.isArray(s.FinalImagesURL) && s.FinalImagesURL.length > 0)) return IMAGE_FINISHED;
+            if (IMAGE_IN_PROGRESS_CODES.has(code)) return IMAGE_IN_PROGRESS;
+            return undefined;
+        }
+        case 'list_images': {
+            const perPage = args?.imagesPerPage ?? DEFAULT_PAGE_SIZE;
+            if (Array.isArray(data.Images) && data.Images.length > 0 && data.Images.length >= perPage) {
+                return `This page is full, so more images may match: call list_images again with page=${(args?.page ?? 1) + 1} if needed.`;
+            }
+            return undefined;
+        }
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * The text of a successful tool result: compact JSON without the Platform's no-error envelope,
+ * plus next_step when there is outcome-specific guidance.
+ * @param {any} data
+ * @param {string} [nextStep]
+ */
+function toolResultText(data, nextStep) {
+    let out = data;
+    if (isPlainObject(data)) {
+        out = { ...data };
+        if (out.ErrorCode === 'NoError' || out.ErrorCode === 0) delete out.ErrorCode;
+        if (out.Message === '' || out.Message === null) delete out.Message;
+        if (nextStep) out.next_step = nextStep;
+    }
+    return JSON.stringify(out ?? null);
+}
+
+/**
+ * Recovery advice for a tagged error message, or '' when the message already says what to do.
+ * The credential advice must never invite the user to paste a key into the chat: agents
+ * never see keys, and that is a product promise.
+ * @param {string} message
+ * @param {{ sync?: boolean, credentialVars: string }} opts
+ */
+function recoveryHint(message, { sync = false, credentialVars }) {
+    const tag = /^\[([A-Z0-9_]+)\]/.exec(message)?.[1];
+    if (!tag) return '';
+    if (tag === 'AUTH_ERROR' || tag === 'HTTP_401') {
+        return `The credentials are missing or were rejected. Ask the user to check ${credentialVars} in the Pixelz .env file, then restart the MCP server. Never ask the user to paste a key into the chat.`;
+    }
+    if (tag === 'HTTP_403') {
+        return `Access denied. The credentials may be wrong, or the account may lack access to this operation: ask the user to check ${credentialVars} in the Pixelz .env file or contact Pixelz support. Never ask the user to paste a key into the chat.`;
+    }
+    if (tag === 'HTTP_404') {
+        return 'Not found. Check the ID you passed is one returned by an earlier result (jobId, imageTicket, templateId); do not guess IDs.';
+    }
+    if (tag === 'HTTP_429') return 'Rate limited. Wait before calling again.';
+    if (/^HTTP_5\d\d$/.test(tag)) {
+        return 'Pixelz service error. Try again later. If this was a billable submission, ask the user before resubmitting: the first attempt may have been created.';
+    }
+    if (tag === 'TIMEOUT') {
+        return sync
+            ? 'Synchronous processing timed out. Retry without sync: async mode returns a job_id immediately.'
+            : 'The request may still have completed on the server. If this was a billable submission, ask the user before resubmitting.';
+    }
+    if (tag === 'NETWORK_ERROR') return 'Could not reach the Pixelz API. Check the internet connection or proxy, then retry.';
+    return '';
+}
+
+/**
+ * @param {string} message
+ * @param {{ sync?: boolean, credentialVars: string }} opts
+ */
+function withRecoveryHint(message, opts) {
+    const hint = recoveryHint(message, opts);
+    return hint ? `${message}\nNext step: ${hint}` : message;
 }
 
 /**
@@ -317,5 +452,6 @@ module.exports = {
     MAX_FILE_SIZE, AUTOMATION_MIME_TYPES, AUTOMATION_UPLOAD_EXTENSIONS, PLATFORM_UPLOAD_EXTENSIONS,
     HEX_COLOR, CROP_LOCATIONS, UPLOAD_UNAVAILABLE, STATUS_ALIASES,
     UploadFile, networkCode, backoff, filterNull, validateId, isUrl, resolveStatus, checkApiError, parsePlatformPresign, readPackageVersion,
+    automationNextStep, platformNextStep, toolResultText, recoveryHint, withRecoveryHint,
     loadEnv, createRedactor, createLogger, createHttp, resolveLocalFile,
 };
